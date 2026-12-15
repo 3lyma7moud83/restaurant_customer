@@ -3,10 +3,12 @@ import 'package:flutter/foundation.dart';
 
 import '../core/services/error_logger.dart';
 import 'session_manager.dart';
+import '../core/cache/local_reference_cache.dart';
 
 class ItemsService {
   static final _client = Supabase.instance.client;
   static const Duration _cacheTtl = Duration(minutes: 5);
+  static final _displayCache = LocalReferenceCache('customer_menu_items_v1');
   static final Map<String, _ItemsCacheEntry> _itemsCache = {};
   static final Map<String, Future<List<Map<String, dynamic>>>> _pending = {};
   static final Map<String, Future<List<Map<String, dynamic>>>> _forced = {};
@@ -20,6 +22,7 @@ class ItemsService {
     _itemsCache.clear();
     _pending.clear();
     _forced.clear();
+    _displayCache.invalidateAll();
   }
 
   @visibleForTesting
@@ -70,15 +73,24 @@ class ItemsService {
       if (active != null) return active;
     }
     final version = _cacheVersion;
-    final task = _fetchByCategory(
-      restaurantId: restaurantId,
-      categoryId: categoryId,
-      forceRefresh: forceRefresh,
-      page: page,
-      pageSize: pageSize,
-      expectedVersion: version,
-      expectedUser: user,
-    );
+    final task = _displayCache.read(
+        scope: user,
+        key: key,
+        ttl: _cacheTtl,
+        forceRefresh: forceRefresh,
+        allowStaleOnError: true,
+        isCurrent: () =>
+            _cacheVersion == version &&
+            (_client.auth.currentUser?.id ?? 'anonymous') == user,
+        load: () => _fetchByCategory(
+              restaurantId: restaurantId,
+              categoryId: categoryId,
+              forceRefresh: forceRefresh,
+              page: page,
+              pageSize: pageSize,
+              expectedVersion: version,
+              expectedUser: user,
+            ).timeout(const Duration(seconds: 12)));
     _pending[key] = task;
     if (forceRefresh) _forced[key] = task;
     try {
@@ -87,6 +99,34 @@ class ItemsService {
       if (identical(_pending[key], task)) _pending.remove(key);
       if (identical(_forced[key], task)) _forced.remove(key);
     }
+  }
+
+  static Future<Map<String, dynamic>?> fetchDisplayItem(
+      {required String itemId,
+      required String restaurantId,
+      required String categoryId,
+      bool forceRefresh = false}) async {
+    final owner = _client.auth.currentUser?.id ?? 'anonymous';
+    final version = _cacheVersion;
+    final rows = await _displayCache.read(
+        scope: owner,
+        key: 'item:$restaurantId:$categoryId:$itemId',
+        ttl: _cacheTtl,
+        forceRefresh: forceRefresh,
+        allowStaleOnError: true,
+        isCurrent: () =>
+            version == _cacheVersion &&
+            (_client.auth.currentUser?.id ?? 'anonymous') == owner,
+        load: () => _client
+            .from('items')
+            .select(
+                'id,restaurant_id,category_id,name,price,image_url,item_variants($_variantSelectColumns)')
+            .eq('id', itemId)
+            .eq('restaurant_id', restaurantId)
+            .eq('category_id', categoryId)
+            .limit(1)
+            .timeout(const Duration(seconds: 12)));
+    return rows.isEmpty ? null : rows.single;
   }
 
   static Future<List<Map<String, dynamic>>> _fetchByCategory({

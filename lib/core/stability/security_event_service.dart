@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../services/error_logger.dart';
@@ -36,6 +37,14 @@ class SecurityEventService {
   bool _flushInFlight = false;
   bool _remoteDisabled = false;
   String? _remoteDisabledReason;
+
+  @visibleForTesting
+  List<SecurityEventRecord> get recentEventsForTesting =>
+      List<SecurityEventRecord>.unmodifiable(_recentEvents);
+
+  @visibleForTesting
+  List<Map<String, dynamic>> get bufferedEventsForTesting =>
+      List<Map<String, dynamic>>.unmodifiable(_buffer);
 
   Future<void> initialize() async {
     if (_initialized) {

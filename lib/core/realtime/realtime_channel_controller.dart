@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../services/session_manager.dart';
@@ -42,7 +43,7 @@ bool realtimeStatusRequiresRecovery(RealtimeSubscribeStatus status) {
   };
 }
 
-class RealtimeChannelController {
+class RealtimeChannelController with WidgetsBindingObserver {
   static final Set<RealtimeChannelController> _activeControllers =
       <RealtimeChannelController>{};
   static final Map<String, RealtimeChannelController> _channelRegistry =
@@ -65,12 +66,24 @@ class RealtimeChannelController {
     required SupabaseClient client,
     required String topicPrefix,
     this.onSubscribed,
+    this.closeOnBackground = false,
+    Future<Session?> Function()? validateSession,
+    Future<String> Function(RealtimeChannel)? removeChannel,
   })  : _client = client,
-        _topicPrefix = topicPrefix;
+        _topicPrefix = topicPrefix,
+        _validateSession = validateSession,
+        _removeChannelOverride = removeChannel {
+    WidgetsBinding.instance.addObserver(this);
+    final state = WidgetsBinding.instance.lifecycleState;
+    _foreground = state == null || state == AppLifecycleState.resumed;
+  }
 
   final SupabaseClient _client;
   final String _topicPrefix;
   final RealtimeSubscribedCallback? onSubscribed;
+  final bool closeOnBackground;
+  final Future<Session?> Function()? _validateSession;
+  final Future<String> Function(RealtimeChannel)? _removeChannelOverride;
 
   RealtimeChannel? _channel;
   RealtimeChannelBuilder? _builder;
@@ -88,8 +101,55 @@ class RealtimeChannelController {
   bool _authTerminated = false;
   bool _suspendedForMissingSession = false;
   bool _presenceRegistered = false;
+  bool _foreground = true;
+  bool _resumeReplacementNeeded = false;
+  Future<void>? _backgroundRemoval;
+  bool _configurationBlocked = false;
+  bool _ownerReady = false;
   int _restartAttempts = 0;
   int _subscriptionGeneration = 0;
+  DateTime? _subscribedAt;
+
+  @visibleForTesting
+  int get debugConsecutiveFailures => _restartAttempts;
+  @visibleForTesting
+  bool get debugForeground => _foreground;
+  @visibleForTesting
+  bool get debugConfigurationBlocked => _configurationBlocked;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_disposed) return;
+    if (state == AppLifecycleState.resumed) {
+      if (_foreground) return;
+      _foreground = true;
+      if (!_configurationBlocked && _builder != null) {
+        _startAuthRevalidationWatcher();
+        if (_resumeReplacementNeeded || _channel == null) {
+          _resumeReplacementNeeded = false;
+          _queueReplaceChannel();
+        }
+      }
+      return;
+    }
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _foreground = false;
+      if (_restartTimer != null) _resumeReplacementNeeded = true;
+      _cancelRestartTimer();
+      _cancelAuthRevalidationTimer();
+      if (closeOnBackground && _builder != null) {
+        _resumeReplacementNeeded = true;
+        final channel = _channel;
+        _channel = null;
+        if (channel != null) {
+          _backgroundRemoval = _removeChannel(channel, reason: 'background');
+        }
+      }
+    }
+  }
 
   static Map<String, int> debugResourceCounts() {
     if (!kDebugMode) {
@@ -106,27 +166,33 @@ class RealtimeChannelController {
     RealtimeChannelBuilder builder, {
     bool resetConnectionState = false,
   }) {
+    if (_disposed ||
+        (_builder != null && !_configurationBlocked && !resetConnectionState)) {
+      return;
+    }
     _builder = builder;
     _authTerminated = false;
+    _configurationBlocked = false;
+    _ownerReady = false;
     _ensureAuthLifecycleHook();
     if (resetConnectionState) {
       _hasSubscribedOnce = false;
     }
     _activeControllers.add(this);
-    _registerSingleActiveTopicOwner();
+    unawaited(_registerSingleActiveTopicOwner());
     unawaited(StabilityMetricsService.instance.initialize());
     if (!_presenceRegistered) {
       RealtimePresenceService.instance.register(_topicPrefix);
       _presenceRegistered = true;
     }
-    _startAuthRevalidationWatcher();
+    if (_foreground) _startAuthRevalidationWatcher();
     _cancelRestartTimer();
-    _queueReplaceChannel();
   }
 
   Future<void> clear() async {
     _logCleanupStarted(reason: 'clear');
     _cancelRestartTimer();
+    _resumeReplacementNeeded = false;
     _setLifecycle(RealtimeConnectionLifecycle.disconnected);
     final channel = _channel;
     _channel = null;
@@ -142,6 +208,7 @@ class RealtimeChannelController {
   Future<void> dispose() async {
     _logCleanupStarted(reason: 'dispose');
     _disposed = true;
+    WidgetsBinding.instance.removeObserver(this);
     _activeControllers.remove(this);
     if (identical(_channelRegistry[_topicPrefix], this)) {
       _channelRegistry.remove(_topicPrefix);
@@ -154,11 +221,20 @@ class RealtimeChannelController {
       _presenceRegistered = false;
     }
     await clear();
+    await _backgroundRemoval;
     _logCleanupFinished(reason: 'dispose');
   }
 
   void _queueReplaceChannel() {
-    if (_disposed || _authTerminated || _suspendedForMissingSession) {
+    if (_disposed ||
+        _authTerminated ||
+        _suspendedForMissingSession ||
+        _configurationBlocked ||
+        !_ownerReady) {
+      return;
+    }
+    if (!_foreground) {
+      _resumeReplacementNeeded = true;
       return;
     }
     if (!_hasAuthenticatedUser) {
@@ -183,6 +259,15 @@ class RealtimeChannelController {
         return;
       }
 
+      final backgroundRemoval = _backgroundRemoval;
+      if (backgroundRemoval != null) {
+        await backgroundRemoval;
+        if (identical(_backgroundRemoval, backgroundRemoval)) {
+          _backgroundRemoval = null;
+        }
+      }
+      if (_disposed || !_foreground) return;
+
       final user = _client.auth.currentUser;
       if (user == null) {
         await _suspendUntilAuthenticated(reason: 'missing_current_user');
@@ -201,18 +286,19 @@ class RealtimeChannelController {
         await _removeChannel(previousChannel, reason: 'replace');
       }
 
-      if (_disposed) {
+      if (_disposed || !_foreground || _configurationBlocked) {
+        if (!_foreground) _resumeReplacementNeeded = true;
         return;
       }
 
-      await SessionManager.instance.ensureValidSession(
-        requireSession: false,
-      );
+      await (_validateSession?.call() ??
+          SessionManager.instance.ensureValidSession(requireSession: false));
       if (_client.auth.currentUser == null) {
         await _suspendUntilAuthenticated(reason: 'missing_current_user');
         return;
       }
-      if (_disposed) {
+      if (_disposed || !_foreground || _configurationBlocked) {
+        if (!_foreground) _resumeReplacementNeeded = true;
         return;
       }
 
@@ -236,11 +322,8 @@ class RealtimeChannelController {
         switch (status) {
           case RealtimeSubscribeStatus.subscribed:
             _cancelRestartTimer();
-            _restartAttempts = 0;
+            _subscribedAt = DateTime.now();
             _setLifecycle(RealtimeConnectionLifecycle.connected);
-            RealtimePresenceService.instance.markReconnectSucceeded(
-              _topicPrefix,
-            );
             _suspendedForMissingSession = false;
             final didReconnect = _hasSubscribedOnce;
             _hasSubscribedOnce = true;
@@ -281,6 +364,11 @@ class RealtimeChannelController {
                   reason: 'channel_auth_revalidation_failed',
                 ),
               );
+              return;
+            }
+            if (_isConfigurationFailure(error)) {
+              _configurationBlocked = true;
+              unawaited(_stopAfterConfigurationFailure());
               return;
             }
             _scheduleRestart(reason: status.name);
@@ -337,14 +425,29 @@ class RealtimeChannelController {
     }
   }
 
+  Future<void> _stopAfterConfigurationFailure() async {
+    StabilityLogger.realtime(
+      'Subscription Configuration Rejected topic=$_topicPrefix; retries stopped',
+    );
+    _cancelRestartTimer();
+    _cancelAuthRevalidationTimer();
+    await clear();
+  }
+
   void _scheduleRestart({required String reason}) {
-    if (_disposed || _builder == null) {
+    _subscribedAt = null;
+    if (_disposed || _builder == null || _configurationBlocked) {
+      return;
+    }
+    if (!_foreground) {
+      _resumeReplacementNeeded = true;
       return;
     }
     if (!_hasAuthenticatedUser) {
       unawaited(_suspendUntilAuthenticated(reason: 'restart_missing_user'));
       return;
     }
+    if (_restartAttempts >= 5) return;
     _restartAttempts += 1;
     _setLifecycle(RealtimeConnectionLifecycle.reconnecting);
     RealtimePresenceService.instance.markReconnectScheduled(_topicPrefix);
@@ -353,7 +456,7 @@ class RealtimeChannelController {
       'Reconnect Started topic=$_topicPrefix attempt=$_restartAttempts delay=${delay.inMilliseconds}ms reason=$reason',
     );
 
-    if (_restartAttempts >= 5) {
+    if (_restartAttempts == 5) {
       StabilityLogger.realtime(
         'Realtime reconnect loop topic=$_topicPrefix attempts=$_restartAttempts reason=$reason',
       );
@@ -380,6 +483,11 @@ class RealtimeChannelController {
           reason: 'realtime_unstable',
         ),
       );
+      // The SDK can rejoin on socket recovery. Stop controller retries until
+      // the next foreground transition instead of polling indefinitely.
+      _resumeReplacementNeeded = true;
+      _cancelRestartTimer();
+      return;
     }
 
     _cancelRestartTimer();
@@ -387,7 +495,11 @@ class RealtimeChannelController {
     _restartTimer = Timer(delay, () {
       _restartTimer = null;
       _decrementDebugTimers();
-      if (_disposed || _builder == null) {
+      if (_disposed || _builder == null || _configurationBlocked) {
+        return;
+      }
+      if (!_foreground) {
+        _resumeReplacementNeeded = true;
         return;
       }
       if (!_hasAuthenticatedUser) {
@@ -402,12 +514,15 @@ class RealtimeChannelController {
     if (_disposed || _builder == null || _jwtRefreshInFlight) {
       return;
     }
+    if (!_foreground) {
+      _resumeReplacementNeeded = true;
+      return;
+    }
 
     _jwtRefreshInFlight = true;
     try {
-      await SessionManager.instance.ensureValidSession(
-        requireSession: false,
-      );
+      await (_validateSession?.call() ??
+          SessionManager.instance.ensureValidSession(requireSession: false));
     } catch (error, stack) {
       await ErrorLogger.logError(
         module: 'realtime_channel_controller.refresh_session.$_topicPrefix',
@@ -438,8 +553,16 @@ class RealtimeChannelController {
     }
     _incrementDebugTimers();
     _authRevalidationTimer = Timer.periodic(const Duration(seconds: 35), (_) {
-      if (_disposed || _channel == null) {
+      if (_disposed || !_foreground || _channel == null) {
         return;
+      }
+      final since = _subscribedAt;
+      if (_lifecycle == RealtimeConnectionLifecycle.connected &&
+          since != null &&
+          DateTime.now().difference(since) >= const Duration(seconds: 30)) {
+        _restartAttempts = 0;
+        _subscribedAt = null;
+        RealtimePresenceService.instance.markReconnectSucceeded(_topicPrefix);
       }
       unawaited(_revalidateAuthState());
     });
@@ -451,9 +574,8 @@ class RealtimeChannelController {
     }
     _authRevalidationInFlight = true;
     try {
-      final session = await SessionManager.instance.ensureValidSession(
-        requireSession: false,
-      );
+      final session = await (_validateSession?.call() ??
+          SessionManager.instance.ensureValidSession(requireSession: false));
       if (session != null) {
         return;
       }
@@ -522,7 +644,10 @@ class RealtimeChannelController {
         return;
       }
 
-      if (_channel == null && !_authTerminated && _builder != null) {
+      if (_channel == null &&
+          !_replaceInFlight &&
+          !_authTerminated &&
+          _builder != null) {
         _queueReplaceChannel();
       }
     });
@@ -547,10 +672,12 @@ class RealtimeChannelController {
     );
   }
 
-  void _registerSingleActiveTopicOwner() {
+  Future<void> _registerSingleActiveTopicOwner() async {
     final currentOwner = _channelRegistry[_topicPrefix];
     if (currentOwner == null || identical(currentOwner, this)) {
       _channelRegistry[_topicPrefix] = this;
+      _ownerReady = true;
+      _queueReplaceChannel();
       return;
     }
 
@@ -562,12 +689,13 @@ class RealtimeChannelController {
     StabilityLogger.realtime(
       'Duplicate realtime topic replaced topic=$_topicPrefix',
     );
-    unawaited(
-      currentOwner._forceTerminateAuthChannels(
-        reason: 'duplicate_topic_replaced',
-      ),
+    await currentOwner._forceTerminateAuthChannels(
+      reason: 'duplicate_topic_replaced',
     );
+    if (_disposed) return;
     _channelRegistry[_topicPrefix] = this;
+    _ownerReady = true;
+    _queueReplaceChannel();
   }
 
   void _setLifecycle(RealtimeConnectionLifecycle next) {
@@ -589,11 +717,12 @@ class RealtimeChannelController {
     required String reason,
   }) async {
     try {
-      await _client.removeChannel(channel);
+      final status = await (_removeChannelOverride?.call(channel) ??
+          _client.removeChannel(channel));
       _decrementDebugChannels();
-      StabilityLogger.realtime(
-        'Channel Removed Successfully topic=$_topicPrefix reason=$reason',
-      );
+      StabilityLogger.realtime(status == 'ok'
+          ? 'Channel Removed Successfully topic=$_topicPrefix reason=$reason'
+          : 'Channel Removal Completed topic=$_topicPrefix reason=$reason status=$status');
       StabilityLogger.realtime(
         'Subscription Removed topic=$_topicPrefix',
       );
@@ -749,5 +878,12 @@ class RealtimeChannelController {
         message.contains('row level security') ||
         message.contains('forbidden') ||
         message.contains('revoked');
+  }
+
+  bool _isConfigurationFailure(Object? error) {
+    final message = error?.toString().toLowerCase() ?? '';
+    return message.contains(
+      'unable to subscribe to changes with given parameters',
+    );
   }
 }

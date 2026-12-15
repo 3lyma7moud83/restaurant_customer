@@ -8,19 +8,31 @@ const _authQueryKeys = <String>{
   'error',
   'error_code',
   'error_description',
+  'access_token',
+  'refresh_token',
+  'provider_token',
+  'provider_refresh_token',
+  'expires_at',
+  'expires_in',
+  'token_type',
 };
 
 bool hasOAuthCallbackParameters() {
   final uri = Uri.base;
   return _authQueryKeys.any(uri.queryParameters.containsKey) ||
       uri.fragment.contains('access_token') ||
+      uri.fragment.contains('refresh_token') ||
       uri.fragment.contains('error_description');
 }
 
 String cleanOAuthRedirectUrl() {
   final uri = Uri.base;
-  return uri.replace(
-      queryParameters: const <String, String>{}, fragment: '').toString();
+  return Uri(
+    scheme: uri.scheme,
+    host: uri.host,
+    port: uri.hasPort ? uri.port : null,
+    path: uri.path.isEmpty ? '/' : uri.path,
+  ).toString();
 }
 
 void clearOAuthCallbackParameters() {
@@ -31,11 +43,14 @@ void clearOAuthCallbackParameters() {
 
   final nextQuery = Map<String, String>.from(uri.queryParameters)
     ..removeWhere((key, _) => _authQueryKeys.contains(key));
-  final nextUri = uri.replace(
+  final nextUri = Uri(
+    path: uri.path,
     queryParameters: nextQuery.isEmpty ? null : nextQuery,
-    fragment: '',
   );
 
-  html.window.history
-      .replaceState(null, html.document.title, nextUri.toString());
+  html.window.history.replaceState(
+    html.window.history.state,
+    html.document.title,
+    nextUri.toString(),
+  );
 }

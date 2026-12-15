@@ -39,11 +39,25 @@ class ErrorMetricsSnapshot {
 }
 
 class ErrorService {
-  ErrorService._();
+  ErrorService._()
+      : _reporter = ErrorReporter(),
+        _userIdOverride = null,
+        _appVersionOverride = null;
+
+  @visibleForTesting
+  ErrorService.forTesting({
+    required ErrorReporter reporter,
+    required String? Function() currentUserId,
+    required Future<String> Function() appVersion,
+  })  : _reporter = reporter,
+        _userIdOverride = currentUserId,
+        _appVersionOverride = appVersion;
 
   static final ErrorService instance = ErrorService._();
 
-  final ErrorReporter _reporter = ErrorReporter();
+  final ErrorReporter _reporter;
+  final String? Function()? _userIdOverride;
+  final Future<String> Function()? _appVersionOverride;
   final StreamController<AppError> _streamController =
       StreamController<AppError>.broadcast();
 
@@ -92,6 +106,18 @@ class ErrorService {
     bool showUserMessage = false,
     bool includeCodeInSnack = false,
   }) async {
+    // Capture ownership before initialization or connectivity can yield.
+    String? capturedUserId;
+    try {
+      final currentUserId = _currentUserId;
+      // An explicitly supplied ID is valid only when it matches this session.
+      capturedUserId =
+          userId == null || userId == currentUserId ? currentUserId : null;
+    } catch (_) {
+      // Unknown ownership is safer than breaking the original error handler.
+      capturedUserId = null;
+    }
+    final capturedAt = DateTime.now().toUtc();
     try {
       if (!_initialized) {
         await initialize();
@@ -103,11 +129,9 @@ class ErrorService {
         action: action,
       );
 
-      final resolvedUserId = userId ?? _currentUserId;
       final resolvedRestaurantId = restaurantId ?? _metadata('restaurant_id');
       final resolvedDriverId = driverId ?? _metadata('driver_id');
       final internetStatus = await _reporter.resolveInternetStatus();
-      final createdAt = DateTime.now().toUtc();
       final effectiveStack = stackTrace ?? StackTrace.current;
       final appError = AppError(
         code: mapping.code,
@@ -121,14 +145,14 @@ class ErrorService {
         action: action,
         module: module,
         appName: _appName,
-        userId: resolvedUserId,
+        userId: capturedUserId,
         restaurantId: resolvedRestaurantId,
         driverId: resolvedDriverId,
         deviceInfo: _deviceInfo(),
         osInfo: _osInfo(),
         appVersion: _appVersion,
         internetStatus: internetStatus,
-        createdAt: createdAt,
+        createdAt: capturedAt,
         fingerprint: _fingerprint(
           type: mapping.type,
           stack: effectiveStack,
@@ -139,7 +163,10 @@ class ErrorService {
 
       _track(appError);
       ErrorLogFormatter.log(appError);
-      unawaited(_reporter.report(appError));
+      // Background FCM handlers await capture; finish the local persistence
+      // attempt before they return, without waiting for the network request.
+      await _reporter.enqueue(appError);
+      _reporter.dispatch(appError);
       _streamController.add(appError);
 
       if (showUserMessage) {
@@ -152,8 +179,10 @@ class ErrorService {
       return appError;
     } catch (captureError, captureStack) {
       debugPrint(
-        '[CRITICAL][ERROR][${DateTime.now().toUtc().toIso8601String()}] '
-        'ErrorService.capture failed: $captureError\n$captureStack',
+        redactErrorLog(
+          '[CRITICAL][ERROR][${DateTime.now().toUtc().toIso8601String()}] '
+          'ErrorService.capture failed: $captureError\n$captureStack',
+        ),
       );
       final fallback = AppError(
         code: 'ERR-UNK-001',
@@ -167,14 +196,14 @@ class ErrorService {
         action: action,
         module: module,
         appName: _appName,
-        userId: userId ?? _currentUserId,
+        userId: capturedUserId,
         restaurantId: restaurantId,
         driverId: driverId,
         deviceInfo: _deviceInfo(),
         osInfo: _osInfo(),
         appVersion: _appVersion,
         internetStatus: 'unknown',
-        createdAt: DateTime.now().toUtc(),
+        createdAt: capturedAt,
         fingerprint: sha256
             .convert(utf8.encode('unknown|$module|${action ?? '-'}'))
             .toString(),
@@ -228,78 +257,28 @@ class ErrorService {
     );
   }
 
+  /// Legacy API: table access is unavailable to customers; returns local counts.
   Future<List<Map<String, dynamic>>> topErrorsFromSupabase({
     int limit = 10,
   }) async {
-    final client = _clientOrNull;
-    if (client == null) {
-      return const <Map<String, dynamic>>[];
-    }
-
-    try {
-      final response = await client
-          .from('system_errors')
-          .select('error_code, occurrences')
-          .limit(500);
-      final aggregate = <String, int>{};
-      for (final row in (response as List<dynamic>).whereType<Map>()) {
-        final key = row['error_code']?.toString().trim();
-        if (key == null || key.isEmpty) {
-          continue;
-        }
-        final occurrences = _toInt(row['occurrences']) ?? 1;
-        aggregate.update(key, (value) => value + occurrences,
-            ifAbsent: () => occurrences);
-      }
-      final entries = aggregate.entries.toList(growable: false)
-        ..sort((a, b) => b.value.compareTo(a.value));
-      return entries
-          .take(limit)
-          .map((entry) => <String, dynamic>{
-                'error_code': entry.key,
-                'occurrences': entry.value,
-              })
-          .toList(growable: false);
-    } catch (_) {
-      return const <Map<String, dynamic>>[];
-    }
+    return _topEntries(_errorCountByCode)
+        .take(limit)
+        .map((entry) => <String, dynamic>{
+              'error_code': entry.key,
+              'occurrences': entry.value
+            })
+        .toList(growable: false);
   }
 
+  /// Legacy API: table access is unavailable to customers; returns local counts.
   Future<List<Map<String, dynamic>>> topScreensFromSupabase({
     int limit = 10,
   }) async {
-    final client = _clientOrNull;
-    if (client == null) {
-      return const <Map<String, dynamic>>[];
-    }
-
-    try {
-      final response = await client
-          .from('system_errors')
-          .select('screen, occurrences')
-          .limit(500);
-      final aggregate = <String, int>{};
-      for (final row in (response as List<dynamic>).whereType<Map>()) {
-        final key = row['screen']?.toString().trim();
-        if (key == null || key.isEmpty) {
-          continue;
-        }
-        final occurrences = _toInt(row['occurrences']) ?? 1;
-        aggregate.update(key, (value) => value + occurrences,
-            ifAbsent: () => occurrences);
-      }
-      final entries = aggregate.entries.toList(growable: false)
-        ..sort((a, b) => b.value.compareTo(a.value));
-      return entries
-          .take(limit)
-          .map((entry) => <String, dynamic>{
-                'screen': entry.key,
-                'occurrences': entry.value,
-              })
-          .toList(growable: false);
-    } catch (_) {
-      return const <Map<String, dynamic>>[];
-    }
+    return _topEntries(_errorCountByScreen)
+        .take(limit)
+        .map((entry) =>
+            <String, dynamic>{'screen': entry.key, 'occurrences': entry.value})
+        .toList(growable: false);
   }
 
   void _track(AppError error) {
@@ -401,7 +380,9 @@ class ErrorService {
     return text;
   }
 
-  String? get _currentUserId => _clientOrNull?.auth.currentUser?.id;
+  String? get _currentUserId => _userIdOverride == null
+      ? _clientOrNull?.auth.currentSession?.user.id
+      : _userIdOverride();
 
   SupabaseClient? get _clientOrNull {
     try {
@@ -413,6 +394,7 @@ class ErrorService {
 
   Future<String> _resolveAppVersion() async {
     try {
+      if (_appVersionOverride != null) return await _appVersionOverride();
       final info = await PackageInfo.fromPlatform();
       final version = info.version.trim();
       final build = info.buildNumber.trim();
@@ -451,15 +433,5 @@ class ErrorService {
     );
 
     return output;
-  }
-
-  int? _toInt(Object? value) {
-    if (value is int) {
-      return value;
-    }
-    if (value is num) {
-      return value.toInt();
-    }
-    return int.tryParse(value?.toString() ?? '');
   }
 }

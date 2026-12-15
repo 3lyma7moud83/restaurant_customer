@@ -651,7 +651,6 @@ class OrdersService {
       );
       StabilityLogger.deliveryConfirmation(
         'Customer Reported Delivery Issue order=$orderId '
-        'reason=$normalizedReason '
         'authoritative_state_version=${authoritativeStateVersion ?? '-'} '
         'order_version=${orderVersion ?? '-'}',
       );
@@ -1087,23 +1086,30 @@ class OrdersService {
         normalized.contains('temporarily unavailable');
   }
 
-  static Future<dynamic> _runDeliveryConfirmationRpc(
+  static Future<void> _runDeliveryConfirmationRpc(
     String rpcName, {
     required Map<String, dynamic> params,
-  }) {
-    return SessionManager.instance.runWithValidSession<dynamic>(
-      () => _client
-          .rpc(
-            rpcName,
-            params: params,
-          )
-          .timeout(_deliveryConfirmationRequestTimeout),
+  }) async {
+    final completed = await SessionManager.instance.runWithValidSession<bool>(
+      () async {
+        await _client
+            .rpc(rpcName, params: params)
+            .timeout(_deliveryConfirmationRequestTimeout);
+        return true;
+      },
       requireSession: true,
     );
+    if (completed != true) {
+      throw const PostgrestException(message: 'session_required');
+    }
   }
 
   static String _deliveryConfirmationUserMessage(Object error) {
     final normalized = error.toString().toLowerCase();
+
+    if (normalized.contains('session_required')) {
+      return 'سجّل الدخول مرة أخرى لإكمال الإجراء.';
+    }
 
     if (_isTransientOrderSubmissionError(error)) {
       return 'تعذر الاتصال بالسيرفر. تحقق من الاتصال وحاول مرة أخرى دون تغيير حالة الطلب.';

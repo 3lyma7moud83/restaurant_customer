@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../features/discovery/order_timeline.dart';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -6,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/ui/app_motion.dart';
+import '../core/ui/app_loading.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -21,6 +23,7 @@ import '../core/theme/app_theme.dart';
 import '../core/theme/theme_controller.dart';
 import '../core/ui/app_snackbar.dart';
 import '../services/orders_service.dart';
+import 'delivery_issue_page.dart';
 import '../services/session_manager.dart';
 import 'order_chat_page.dart';
 
@@ -829,8 +832,9 @@ class _OrderTrackingPageState extends State<OrderTrackingPage> {
     }
 
     _deliveryConfirmationDialogOpen = true;
+    bool? reportIssue;
     try {
-      await showDeliveryConfirmationDialog(
+      reportIssue = await showDeliveryConfirmationDialog(
         context: context,
         order: order,
         onConfirm: confirmDeliveryReceived,
@@ -838,6 +842,12 @@ class _OrderTrackingPageState extends State<OrderTrackingPage> {
       );
     } finally {
       _deliveryConfirmationDialogOpen = false;
+    }
+    if (reportIssue == true && mounted) {
+      await Navigator.of(context).push<bool>(
+        AppTheme.platformPageRoute(
+            builder: (_) => DeliveryIssuePage(order: order)),
+      );
     }
   }
 
@@ -974,11 +984,12 @@ class _OrderTrackingPageState extends State<OrderTrackingPage> {
         onOpenChat: order == null ? null : _openChatPage,
       ),
       body: AnimatedSwitcher(
+        layoutBuilder: AppShimmer.switcherLayout,
         duration: switcherDuration,
-        child: _loading
-            ? const Center(
+        child: _loading && order == null
+            ? const AppPageSkeleton(
                 key: ValueKey('loading'),
-                child: CircularProgressIndicator(),
+                layout: AppSkeletonLayout.tracking,
               )
             : order == null
                 ? _TrackingErrorState(
@@ -1186,25 +1197,7 @@ class _TrackingLiveRouteCardState extends State<_TrackingLiveRouteCard> {
   }
 
   String _etaLabel(double? remainingDistanceMeters) {
-    if (remainingDistanceMeters == 0) {
-      return 'وصل السائق';
-    }
-    if (remainingDistanceMeters == null) {
-      return 'جارٍ احتساب وقت الوصول.';
-    }
-
-    const averageMetersPerMinute = 320.0;
-    final minutes =
-        math.max(1, (remainingDistanceMeters / averageMetersPerMinute).round());
-    if (minutes >= 60) {
-      final hours = minutes ~/ 60;
-      final remainingMinutes = minutes % 60;
-      if (remainingMinutes == 0) {
-        return 'حوالي $hours ساعة';
-      }
-      return 'حوالي $hours ساعة و$remainingMinutes دقيقة';
-    }
-    return 'حوالي $minutes دقيقة';
+    return 'غير متاح حاليًا';
   }
 
   String _lastUpdatedLabel() {
@@ -1941,6 +1934,7 @@ class _TrackingStatusCard extends StatelessWidget {
     final animationDuration =
         AppMotion.duration(context, AppTheme.sectionTransitionDuration);
     final rawStatus = (order['status'] ?? '').toString().trim();
+    final statusInfo = resolveOrderStatus(rawStatus);
     final mappedRawStatus = _trackingStatusLabelForCustomer(rawStatus);
     final progressState = _TrackingDeliveryProgress.fromOrder(order, context);
 
@@ -1961,8 +1955,8 @@ class _TrackingStatusCard extends StatelessWidget {
             switchInCurve: AppTheme.emphasizedCurve,
             switchOutCurve: Curves.easeInCubic,
             child: Text(
-              progressState.label,
-              key: ValueKey(progressState.label),
+              statusInfo.text,
+              key: ValueKey(statusInfo.text),
               style: TextStyle(
                 color: progressState.color,
                 fontWeight: FontWeight.w800,
@@ -1970,7 +1964,10 @@ class _TrackingStatusCard extends StatelessWidget {
               ),
             ),
           ),
-          if (mappedRawStatus.isNotEmpty &&
+          const SizedBox(height: 12),
+          OrderTimeline(status: rawStatus),
+          if (statusInfo.isActive &&
+              mappedRawStatus.isNotEmpty &&
               mappedRawStatus != progressState.label)
             Padding(
               padding: const EdgeInsets.only(top: 4),
@@ -1983,7 +1980,7 @@ class _TrackingStatusCard extends StatelessWidget {
                 ),
               ),
             ),
-          if (progressState.distanceSummary != null) ...[
+          if (statusInfo.isActive && progressState.distanceSummary != null) ...[
             const SizedBox(height: 8),
             Text(
               progressState.distanceSummary!,
@@ -1995,15 +1992,16 @@ class _TrackingStatusCard extends StatelessWidget {
             ),
           ],
           const SizedBox(height: 8),
-          Text(
-            progressState.driverStatus,
-            style: TextStyle(
-              color: AppTheme.colorsOf(context).textSecondary,
-              fontWeight: FontWeight.w700,
-              fontSize: 12,
+          if (statusInfo.isActive)
+            Text(
+              progressState.driverStatus,
+              style: TextStyle(
+                color: AppTheme.colorsOf(context).textSecondary,
+                fontWeight: FontWeight.w700,
+                fontSize: 12,
+              ),
             ),
-          ),
-          if (progressState.etaSummary != null) ...[
+          if (statusInfo.isActive && progressState.etaSummary != null) ...[
             const SizedBox(height: 6),
             Text(
               progressState.etaSummary!,
@@ -2337,54 +2335,13 @@ class _TrackingDeliveryProgress {
     );
   }
 
-  static String _etaSummaryLabel({
+  static String? _etaSummaryLabel({
     required _TrackingDeliveryStage stage,
     required double? remainingDistance,
     required bool hasAssignedDriver,
   }) {
-    if (stage == _TrackingDeliveryStage.delivered) {
-      return 'وقت الوصول المتوقع: تم التسليم.';
-    }
-    if (!hasAssignedDriver) {
-      return 'وقت الوصول المتوقع: جارِ تعيين السائق.';
-    }
-    if (remainingDistance == null) {
-      return 'وقت الوصول المتوقع: جارِ احتساب الوقت.';
-    }
-
-    const averageMetersPerMinute = 320.0;
-    var minutes = (remainingDistance / averageMetersPerMinute).round();
-    switch (stage) {
-      case _TrackingDeliveryStage.preparing:
-        minutes += 10;
-        break;
-      case _TrackingDeliveryStage.onTheWay:
-        minutes += 3;
-        break;
-      case _TrackingDeliveryStage.nearCustomer:
-        minutes = minutes.clamp(1, 8);
-        break;
-      case _TrackingDeliveryStage.delivered:
-        minutes = 0;
-        break;
-    }
-
-    if (minutes < 1) {
-      minutes = 1;
-    }
-    return 'وقت الوصول المتوقع: حوالي ${_minutesLabel(minutes)}';
-  }
-
-  static String _minutesLabel(int minutes) {
-    if (minutes >= 60) {
-      final hours = minutes ~/ 60;
-      final remainingMinutes = minutes % 60;
-      if (remainingMinutes == 0) {
-        return '$hours ساعة';
-      }
-      return '$hours ساعة و$remainingMinutes دقيقة';
-    }
-    return '$minutes دقيقة';
+    // No routing-duration/arrival timestamp is supplied by this backend.
+    return null;
   }
 
   static String _driverStatusLabel({

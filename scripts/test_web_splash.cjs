@@ -215,11 +215,12 @@ test('app ready just before deadline uses only the remaining fade time', () => {
 
 test('loader failure exposes an accessible reload control without revealing a blank app', () => {
   const h = harness();
-  h.advance(15015);
+  h.advance(8015);
   assert.equal(h.retry.hidden, true);
-  h.advance(15016);
+  h.advance(8016);
   assert.equal(h.retry.hidden, false);
   assert.equal(h.overlay.removed, false);
+  assert.equal(h.metrics.watchdogAt, 8016);
   h.retry.emit('click');
   assert.equal(h.reloads, 1);
 });
@@ -324,4 +325,8 @@ test('markup preserves full-frame contain, original branding, autoplay safety an
   assert.match(html, /firebase-messaging-sw\.js/);
   assert.match(html, /window\.__fcmServiceWorkerReady = registrationPromise/);
   assert.match(html, /<script src="flutter_bootstrap\.js" async>/);
+  assert.match(html, /fetchpriority="high"/);
+  assert.match(html, /preload="metadata"/);
+  assert.match(html, /url\('assets\/assets\/fonts\/Cairo-Regular\.ttf'\)/);
+  assert.doesNotMatch(html, /url\('assets\/fonts\/Cairo-Regular\.ttf'\)/);
 });

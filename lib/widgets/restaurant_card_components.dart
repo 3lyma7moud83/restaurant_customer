@@ -7,13 +7,14 @@ import 'package:flutter/scheduler.dart';
 import '../core/localization/app_localizations.dart';
 import '../core/theme/app_theme.dart';
 import '../core/ui/app_motion.dart';
+import '../core/ui/app_loading.dart';
 
 const Duration _kCardAnimationDuration = AppTheme.sectionTransitionDuration;
 const BorderRadius _kRestaurantCardRadius = BorderRadius.all(
   Radius.circular(18),
 );
 
-class AppCachedImage extends StatelessWidget {
+class AppCachedImage extends StatefulWidget {
   const AppCachedImage({
     super.key,
     required this.imageUrl,
@@ -22,7 +23,7 @@ class AppCachedImage extends StatelessWidget {
     this.borderRadius,
     this.width,
     this.height,
-    this.placeholder = const _ShimmerPlaceholder(),
+    this.placeholder = const AppImageSkeleton(),
     this.errorWidget = const ImageFallback(),
     this.enhanceColors = true,
   });
@@ -37,6 +38,36 @@ class AppCachedImage extends StatelessWidget {
   final Widget errorWidget;
   final bool enhanceColors;
 
+  @override
+  State<AppCachedImage> createState() => _AppCachedImageState();
+}
+
+class _AppCachedImageState extends State<AppCachedImage> {
+  int _attempt = 0;
+
+  @override
+  void didUpdateWidget(covariant AppCachedImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.imageUrl != widget.imageUrl) _attempt = 0;
+  }
+
+  Widget _failedImage(BuildContext context) => LayoutBuilder(
+        builder: (context, bounds) => Stack(fit: StackFit.expand, children: [
+          widget.errorWidget,
+          if (bounds.maxWidth >= 48 && bounds.maxHeight >= 48)
+            PositionedDirectional(
+                top: 0,
+                end: 0,
+                child: IconButton.filledTonal(
+                  tooltip: Localizations.localeOf(context).languageCode == 'ar'
+                      ? 'تعذر تحميل الصورة. إعادة المحاولة'
+                      : 'Image unavailable. Retry',
+                  onPressed: () => setState(() => _attempt++),
+                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                )),
+        ]),
+      );
+
   int? _cacheDimension(double? value, double devicePixelRatio) {
     if (value == null || !value.isFinite || value <= 0) {
       return null;
@@ -48,6 +79,15 @@ class AppCachedImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final imageUrl = widget.imageUrl;
+    final fit = widget.fit;
+    final alignment = widget.alignment;
+    final borderRadius = widget.borderRadius;
+    final width = widget.width;
+    final height = widget.height;
+    final placeholder = widget.placeholder;
+    final errorWidget = widget.errorWidget;
+    final enhanceColors = widget.enhanceColors;
     final normalizedUrl = imageUrl?.trim();
 
     return LayoutBuilder(
@@ -65,6 +105,7 @@ class AppCachedImage extends StatelessWidget {
             : kIsWeb
                 ? Image.network(
                     normalizedUrl,
+                    key: ValueKey('$normalizedUrl:$_attempt'),
                     width: effectiveWidth,
                     height: effectiveHeight,
                     fit: fit,
@@ -79,8 +120,9 @@ class AppCachedImage extends StatelessWidget {
                           child: child,
                         );
                       }
-                      return AnimatedOpacity(
-                        opacity: frame == null ? 0 : 1,
+                      if (frame == null) return placeholder;
+                      return TweenAnimationBuilder<double>(
+                        tween: Tween(begin: 0, end: 1),
                         duration: AppMotion.duration(
                             context, AppMotion.microDuration),
                         curve: Curves.easeOutCubic,
@@ -88,6 +130,8 @@ class AppCachedImage extends StatelessWidget {
                           enhanceColors: enhanceColors,
                           child: child,
                         ),
+                        builder: (_, opacity, child) =>
+                            Opacity(opacity: opacity, child: child),
                       );
                     },
                     loadingBuilder: (context, child, progress) {
@@ -96,9 +140,10 @@ class AppCachedImage extends StatelessWidget {
                       }
                       return placeholder;
                     },
-                    errorBuilder: (_, __, ___) => errorWidget,
+                    errorBuilder: (_, __, ___) => _failedImage(context),
                   )
                 : CachedNetworkImage(
+                    key: ValueKey('$normalizedUrl:$_attempt'),
                     imageUrl: normalizedUrl,
                     width: effectiveWidth,
                     height: effectiveHeight,
@@ -124,7 +169,7 @@ class AppCachedImage extends StatelessWidget {
                       ),
                     ),
                     placeholder: (_, __) => placeholder,
-                    errorWidget: (_, __, ___) => errorWidget,
+                    errorWidget: (_, __, ___) => _failedImage(context),
                   );
 
         final sizedChild = SizedBox(
@@ -138,7 +183,7 @@ class AppCachedImage extends StatelessWidget {
         }
 
         return ClipRRect(
-          borderRadius: borderRadius!,
+          borderRadius: borderRadius,
           child: sizedChild,
         );
       },
@@ -206,7 +251,7 @@ class RestaurantCardImage extends StatelessWidget {
       child: AppCachedImage(
         imageUrl: imageUrl,
         borderRadius: borderRadius,
-        placeholder: const _ShimmerPlaceholder(),
+        placeholder: const AppImageSkeleton(),
         errorWidget: const ImageFallback(
           icon: Icons.storefront_rounded,
           iconSize: 34,
@@ -262,6 +307,7 @@ class RestaurantListCard extends StatelessWidget {
     required this.statusPositive,
     required this.onTap,
     this.onInfoTap,
+    this.favoriteAction,
   });
 
   final String name;
@@ -273,6 +319,7 @@ class RestaurantListCard extends StatelessWidget {
   final bool statusPositive;
   final VoidCallback onTap;
   final VoidCallback? onInfoTap;
+  final Widget? favoriteAction;
 
   @override
   Widget build(BuildContext context) {
@@ -355,10 +402,15 @@ class RestaurantListCard extends StatelessWidget {
                   SizedBox(
                     width: metrics.imageWidth,
                     height: metrics.imageHeight,
-                    child: RestaurantCardImage(
-                      imageUrl: imageUrl,
-                      borderRadius: BorderRadius.circular(metrics.imageRadius),
-                    ),
+                    child: Stack(fit: StackFit.expand, children: [
+                      RestaurantCardImage(
+                          imageUrl: imageUrl,
+                          borderRadius:
+                              BorderRadius.circular(metrics.imageRadius)),
+                      if (favoriteAction != null)
+                        PositionedDirectional(
+                            top: 0, end: 0, child: favoriteAction!),
+                    ]),
                   ),
                   SizedBox(width: metrics.horizontalGap),
                   Expanded(
@@ -604,7 +656,7 @@ class _ImageSkeleton extends StatelessWidget {
       height: height,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(borderRadius),
-        child: const _ShimmerPlaceholder(),
+        child: const AppSkeletonBlock(radius: 0),
       ),
     );
   }
@@ -1159,28 +1211,6 @@ class _InteractiveRestaurantCardState
               ),
             ),
           ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ShimmerPlaceholder extends StatelessWidget {
-  const _ShimmerPlaceholder();
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            scheme.surfaceContainerHigh,
-            scheme.surfaceContainerLow,
-            scheme.surfaceContainerHigh,
-          ],
         ),
       ),
     );

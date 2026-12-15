@@ -1,3 +1,13 @@
+import {
+  tokenInvalidationOutcome,
+  authorizeServiceRequest,
+  classifyFcmError,
+  preferredFcmFailure,
+  redactNotificationDiagnostics,
+  retryDelaySeconds,
+  safeDiagnosticError,
+  safeFcmResponse,
+} from "../_shared/notification_security.ts";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 
 type NotificationStatus = "pending" | "sent" | "failed";
@@ -47,6 +57,7 @@ interface DeliveryLogInsert {
 interface FcmSendResult {
   ok: boolean;
   invalidToken: boolean;
+  retryable: boolean;
   responseBody: Record<string, unknown>;
   errorMessage?: string;
 }
@@ -84,36 +95,18 @@ function isUuid(value: string): boolean {
   return uuidPattern.test(value);
 }
 
-function constantTimeEqual(left: string, right: string): boolean {
-  const encoder = new TextEncoder();
-  const leftBytes = encoder.encode(left);
-  const rightBytes = encoder.encode(right);
-  if (leftBytes.length !== rightBytes.length) return false;
-  let different = 0;
-  for (let index = 0; index < leftBytes.length; index += 1) {
-    different |= leftBytes[index] ^ rightBytes[index];
-  }
-  return different === 0;
-}
-
 function isAuthorizedProcessorRequest(
   request: Request,
   serviceRoleKey: string,
 ): boolean {
-  const bearer =
-    request.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim() ??
-      "";
-  if (bearer && constantTimeEqual(bearer, serviceRoleKey)) return true;
-  const sharedSecret = Deno.env.get("PROCESS_NOTIFICATIONS_SHARED_SECRET")
-    ?.trim();
-  const suppliedSecret =
-    request.headers.get("x-process-notifications-secret")?.trim() ?? "";
-  return Boolean(
-    sharedSecret && suppliedSecret &&
-      constantTimeEqual(suppliedSecret, sharedSecret),
-  );
+  return authorizeServiceRequest(request, {
+    serviceRoleKey,
+    supabaseUrl: mustGetEnv("SUPABASE_URL"),
+    sharedSecrets: [
+      Deno.env.get("PROCESS_NOTIFICATIONS_SHARED_SECRET")?.trim(),
+    ],
+  }).ok;
 }
-
 Deno.serve(async (request) => {
   try {
     if (request.method !== "GET" && request.method !== "POST") {
@@ -168,7 +161,7 @@ Deno.serve(async (request) => {
       200,
     );
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = safeDiagnosticError(error);
     console.error(
       JSON.stringify({
         type: "process_notifications_unhandled_error",
@@ -218,7 +211,9 @@ class NotificationProcessor {
         return summary;
       }
 
-      for (const notification of notifications) {
+      for (const candidate of notifications) {
+        const notification = await this.claimNotification(candidate);
+        if (!notification) continue;
         summary.processed += 1;
         const result = await this.processNotification(notification);
         summary.deliveryLogs += result.deliveryLogs;
@@ -239,28 +234,65 @@ class NotificationProcessor {
   private async fetchDeliverableNotifications(
     notificationId?: string,
   ): Promise<NotificationRow[]> {
-    let query = this.supabase
-      .from("notifications")
-      .select(
-        "id, user_id, title, body, status, retries_count, last_attempt_at, payload, error_message",
-      )
-      .in("status", ["pending", "failed"])
-      .lt("retries_count", maxRetries)
-      .order("created_at", { ascending: true });
+    // A batch deferred by a longer Retry-After must not hide ready rows behind
+    // it. Scan subsequent pages without changing the existing batch limit.
+    for (
+      let offset = 0;
+      offset < queueBatchSize * 500;
+      offset += queueBatchSize
+    ) {
+      let query = this.supabase
+        .from("notifications")
+        .select(
+          "id, user_id, title, body, status, retries_count, last_attempt_at, payload, error_message",
+        )
+        .in("status", ["pending", "failed"])
+        .lt("retries_count", maxRetries)
+        .or(
+          `last_attempt_at.is.null,last_attempt_at.lte.${
+            new Date(Date.now() - 60_000).toISOString()
+          }`,
+        )
+        .order("created_at", { ascending: true });
 
-    query = notificationId
-      ? query.eq("id", notificationId).limit(1)
-      : query.limit(queueBatchSize);
+      query = notificationId
+        ? query.eq("id", notificationId).limit(1)
+        : query.range(offset, offset + queueBatchSize - 1);
 
-    const { data, error } = await query;
+      const { data, error } = await query;
 
-    if (error) {
-      throw new Error(
-        `Failed to fetch pending notifications: ${error.message}`,
+      if (error) {
+        throw new Error(
+          `Failed to fetch pending notifications: ${error.message}`,
+        );
+      }
+
+      const ready = ((data ?? []) as NotificationRow[]).filter((row) =>
+        !row.last_attempt_at || Date.parse(row.last_attempt_at) +
+              Math.max(60, retryDelaySeconds(row.error_message ?? "")) * 1000 <=
+          Date.now()
       );
+      if (
+        ready.length || notificationId || (data ?? []).length < queueBatchSize
+      ) return ready;
     }
+    throw new Error("notification_scan_safety_limit");
+  }
 
-    return (data ?? []) as NotificationRow[];
+  private async claimNotification(
+    row: NotificationRow,
+  ): Promise<NotificationRow | null> {
+    const attemptAt = new Date().toISOString();
+    let query = this.supabase.from("notifications")
+      .update({ last_attempt_at: attemptAt })
+      .eq("id", row.id).eq("user_id", row.user_id)
+      .eq("status", row.status).eq("retries_count", row.retries_count);
+    query = row.last_attempt_at == null
+      ? query.is("last_attempt_at", null)
+      : query.eq("last_attempt_at", row.last_attempt_at);
+    const { data, error } = await query.select("*").maybeSingle();
+    if (error) throw new Error("notification_claim_failed");
+    return data as NotificationRow | null;
   }
 
   private async processNotification(
@@ -273,12 +305,10 @@ class NotificationProcessor {
 
     while (current.retries_count < maxRetries && current.status !== "sent") {
       const tokens = await this.fetchActiveTokens(current.user_id);
-      const attemptAt = new Date().toISOString();
 
       if (tokens.length === 0) {
         await this.markNotificationFailed({
           notification: current,
-          attemptAt,
           nextRetriesCount: maxRetries,
           errorMessage: "No active FCM tokens available for this user.",
         });
@@ -296,6 +326,13 @@ class NotificationProcessor {
       let lastErrorMessage: string | null = null;
 
       for (const token of tokens) {
+        // Renew using the previous lease value. Slow batches remain owned, and
+        // a worker that lost its lease stops before another physical send.
+        const renewed = await this.claimNotification(current);
+        if (!renewed) {
+          return { status: "failed", exhausted: false, deliveryLogs };
+        }
+        current = renewed;
         try {
           const { requestPayload, result } = await this.fcmClient.send(
             current,
@@ -331,17 +368,17 @@ class NotificationProcessor {
             continue;
           }
 
-          lastErrorMessage = result.errorMessage ?? "Unknown FCM error.";
+          lastErrorMessage = preferredFcmFailure(
+            lastErrorMessage,
+            result.errorMessage ?? "FCM:UNKNOWN",
+          );
           if (result.invalidToken) {
             invalidTokenCount += 1;
-            await this.deactivateToken(token, lastErrorMessage);
-          } else {
-            sawRetryableFailure = true;
+            await this.deactivateToken(token, result.errorMessage ?? "FCM:UNREGISTERED");
           }
+          sawRetryableFailure ||= result.retryable;
         } catch (error) {
-          const errorMessage = error instanceof Error
-            ? error.message
-            : String(error);
+          const errorMessage = safeDiagnosticError(error);
           const requestPayload = buildFcmRequest(current, token.fcm_token);
           const loggedRequestPayload = redactFcmRequest(requestPayload);
 
@@ -365,13 +402,16 @@ class NotificationProcessor {
               error: errorMessage,
             }),
           );
-          lastErrorMessage = errorMessage;
+          lastErrorMessage = preferredFcmFailure(
+            lastErrorMessage,
+            "FCM:NETWORK_ERROR",
+          );
           sawRetryableFailure = true;
         }
       }
 
       if (anySuccess) {
-        await this.markNotificationSent(current.id, attemptAt);
+        await this.markNotificationSent(current);
         return {
           status: "sent",
           exhausted: false,
@@ -379,14 +419,12 @@ class NotificationProcessor {
         };
       }
 
-      const allTokensInvalid = invalidTokenCount == tokens.length;
-      const nextRetriesCount = allTokensInvalid && !sawRetryableFailure
+      const nextRetriesCount = !sawRetryableFailure
         ? maxRetries
         : current.retries_count + 1;
 
       await this.markNotificationFailed({
         notification: current,
-        attemptAt,
         nextRetriesCount,
         errorMessage: lastErrorMessage ?? "All FCM delivery attempts failed.",
       });
@@ -399,13 +437,8 @@ class NotificationProcessor {
         };
       }
 
-      current = {
-        ...current,
-        status: "failed",
-        retries_count: nextRetriesCount,
-        last_attempt_at: attemptAt,
-        error_message: lastErrorMessage,
-      };
+      // Retry is scheduled by last_attempt_at, never a tight loop in this invocation.
+      return { status: "failed", exhausted: false, deliveryLogs };
     }
 
     return {
@@ -461,7 +494,7 @@ class NotificationProcessor {
       console.error(
         JSON.stringify({
           type: "notification_delivery_log_insert_error",
-          error: error.message,
+          error: safeDiagnosticError(error),
           payload: log,
         }),
       );
@@ -469,17 +502,20 @@ class NotificationProcessor {
   }
 
   private async markNotificationSent(
-    notificationId: string,
-    attemptAt: string,
+    notification: NotificationRow,
   ): Promise<void> {
     const { error } = await this.supabase
       .from("notifications")
       .update({
         status: "sent",
-        last_attempt_at: attemptAt,
+        last_attempt_at: new Date().toISOString(),
         error_message: null,
       })
-      .eq("id", notificationId);
+      .eq("id", notification.id)
+      .eq("user_id", notification.user_id)
+      .eq("status", notification.status)
+      .eq("last_attempt_at", notification.last_attempt_at)
+      .eq("retries_count", notification.retries_count);
 
     if (error) {
       throw new Error(`Failed to mark notification as sent: ${error.message}`);
@@ -488,20 +524,23 @@ class NotificationProcessor {
 
   private async markNotificationFailed(args: {
     notification: NotificationRow;
-    attemptAt: string;
     nextRetriesCount: number;
     errorMessage: string;
   }): Promise<void> {
-    const { notification, attemptAt, nextRetriesCount, errorMessage } = args;
+    const { notification, nextRetriesCount, errorMessage } = args;
     const { error } = await this.supabase
       .from("notifications")
       .update({
         status: "failed",
         retries_count: nextRetriesCount,
-        last_attempt_at: attemptAt,
+        last_attempt_at: new Date().toISOString(),
         error_message: errorMessage,
       })
-      .eq("id", notification.id);
+      .eq("id", notification.id)
+      .eq("user_id", notification.user_id)
+      .eq("status", notification.status)
+      .eq("last_attempt_at", notification.last_attempt_at)
+      .eq("retries_count", notification.retries_count);
 
     if (error) {
       throw new Error(
@@ -514,14 +553,16 @@ class NotificationProcessor {
     token: PushTokenRow,
     errorMessage: string,
   ): Promise<void> {
-    const { error } = await this.supabase
+    const { data, error } = await this.supabase
       .from(token.source_table)
       .update({
         is_active: false,
         last_error: errorMessage,
         last_seen_at: new Date().toISOString(),
       })
-      .eq("id", token.id);
+      .eq("id", token.id).eq("user_id", token.user_id)
+      .eq("fcm_token", token.fcm_token).eq("is_active", true).select("id");
+    console.info("[process-notifications]", tokenInvalidationOutcome({ data, error }));
 
     if (error) {
       console.error(
@@ -529,7 +570,7 @@ class NotificationProcessor {
           type: "push_token_deactivate_error",
           token_id: token.id,
           source_table: token.source_table,
-          error: error.message,
+          error: safeDiagnosticError(error),
         }),
       );
     }
@@ -559,6 +600,7 @@ class GoogleFcmClient implements FcmClient {
           "Content-Type": "application/json",
         },
         body: JSON.stringify(requestPayload),
+        signal: AbortSignal.timeout(15_000),
       },
     );
 
@@ -569,20 +611,25 @@ class GoogleFcmClient implements FcmClient {
         result: {
           ok: true,
           invalidToken: false,
-          responseBody,
+          retryable: false,
+          responseBody: safeFcmResponse(responseBody, response.status),
         },
       };
     }
 
-    const errorMessage = extractFcmErrorMessage(responseBody) ??
-      `FCM request failed with status ${response.status}.`;
+    const classification = classifyFcmError(
+      responseBody,
+      response.status,
+      response.headers.get("retry-after"),
+    );
     return {
       requestPayload,
       result: {
         ok: false,
-        invalidToken: looksLikeInvalidTokenError(responseBody),
-        responseBody,
-        errorMessage,
+        invalidToken: classification.invalidToken,
+        retryable: classification.retryable,
+        responseBody: safeFcmResponse(responseBody, response.status),
+        errorMessage: classification.message,
       },
     };
   }
@@ -613,8 +660,7 @@ class GoogleFcmClient implements FcmClient {
     const payload = await safeJson(response);
     if (!response.ok) {
       throw new Error(
-        extractFcmErrorMessage(payload) ??
-          "Failed to obtain Google OAuth access token.",
+        "google_oauth_authentication_failed",
       );
     }
 
@@ -650,7 +696,10 @@ class SimulationFcmClient implements FcmClient {
     { requestPayload: Record<string, unknown>; result: FcmSendResult }
   > {
     const key = `${notification.id}:${token.id}`;
-    const nextAttempt = (this.attempts.get(key) ?? 0) + 1;
+    const nextAttempt = Math.max(
+      (this.attempts.get(key) ?? 0) + 1,
+      notification.retries_count + 1,
+    );
     this.attempts.set(key, nextAttempt);
 
     const requestPayload = buildFcmRequest(notification, token.fcm_token);
@@ -661,6 +710,7 @@ class SimulationFcmClient implements FcmClient {
         result: {
           ok: true,
           invalidToken: false,
+          retryable: false,
           responseBody: { name: `simulated/messages/${notification.id}` },
         },
       };
@@ -672,6 +722,7 @@ class SimulationFcmClient implements FcmClient {
         result: {
           ok: true,
           invalidToken: false,
+          retryable: false,
           responseBody: { name: `simulated/messages/${notification.id}` },
         },
       };
@@ -683,14 +734,18 @@ class SimulationFcmClient implements FcmClient {
         result: {
           ok: false,
           invalidToken: true,
+          retryable: false,
           responseBody: {
             error: {
-              status: "INVALID_ARGUMENT",
+              status: "NOT_FOUND",
               message: "Requested entity was not found.",
-              details: [{ errorCode: "UNREGISTERED" }],
+              details: [{
+                "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+                errorCode: "UNREGISTERED",
+              }],
             },
           },
-          errorMessage: "Simulated invalid FCM token.",
+          errorMessage: "FCM:UNREGISTERED",
         },
       };
     }
@@ -700,13 +755,14 @@ class SimulationFcmClient implements FcmClient {
       result: {
         ok: false,
         invalidToken: false,
+        retryable: true,
         responseBody: {
           error: {
             status: "UNAVAILABLE",
             message: "Simulated transient error.",
           },
         },
-        errorMessage: "Simulated transient delivery failure.",
+        errorMessage: "FCM:UNAVAILABLE",
       },
     };
   }
@@ -785,20 +841,10 @@ function buildFcmRequest(
 function redactFcmRequest(
   requestPayload: Record<string, unknown>,
 ): Record<string, unknown> {
-  const message = requestPayload.message;
-  if (
-    message == null || typeof message !== "object" || Array.isArray(message)
-  ) {
-    return requestPayload;
-  }
-
-  return {
-    ...requestPayload,
-    message: {
-      ...(message as Record<string, unknown>),
-      token: "[redacted]",
-    },
-  };
+  return redactNotificationDiagnostics(requestPayload) as Record<
+    string,
+    unknown
+  >;
 }
 
 function normalizeDataPayload(
@@ -866,58 +912,6 @@ function normalizeNotificationLinkCandidate(candidate: unknown): string | null {
   }
 
   return `/${normalized}`;
-}
-
-function looksLikeInvalidTokenError(
-  responseBody: Record<string, unknown>,
-): boolean {
-  const error = isObject(responseBody.error) ? responseBody.error : null;
-  if (!error) {
-    return false;
-  }
-
-  const status = typeof error.status === "string" ? error.status : "";
-  const message = typeof error.message === "string" ? error.message : "";
-  const details = Array.isArray(error.details) ? error.details : [];
-
-  if (
-    status === "NOT_FOUND" ||
-    status === "INVALID_ARGUMENT" ||
-    message.includes("UNREGISTERED")
-  ) {
-    return true;
-  }
-
-  return details.some((detail) => {
-    if (!isObject(detail)) {
-      return false;
-    }
-    const errorCode = typeof detail.errorCode === "string"
-      ? detail.errorCode
-      : "";
-    return [
-      "UNREGISTERED",
-      "INVALID_ARGUMENT",
-      "SENDER_ID_MISMATCH",
-    ].includes(errorCode);
-  });
-}
-
-function extractFcmErrorMessage(
-  responseBody: Record<string, unknown>,
-): string | null {
-  const error = isObject(responseBody.error) ? responseBody.error : null;
-  if (!error) {
-    return null;
-  }
-
-  if (typeof error.message === "string" && error.message.length > 0) {
-    return error.message;
-  }
-  if (typeof error.status === "string" && error.status.length > 0) {
-    return error.status;
-  }
-  return null;
 }
 
 function parseServiceAccount(): { client_email: string; private_key: string } {
@@ -1110,4 +1104,3 @@ function jsonResponse(body: Record<string, unknown>, status: number): Response {
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-

@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_web_plugins/url_strategy.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'core/auth/oauth_callback_cleaner.dart';
 import 'core/config/mapbox_setup.dart';
+import 'core/navigation/customer_web_router.dart';
 import 'core/localization/app_localizations.dart';
 import 'core/localization/locale_controller.dart';
 import 'core/config/env.dart';
@@ -16,12 +20,22 @@ import 'core/ui/web_startup_splash.dart';
 import 'core/ui/app_motion.dart';
 import 'cart/cart_provider.dart';
 import 'pages/home_page.dart';
+import 'pages/app_content_page.dart';
+import 'pages/auth/login_page.dart';
+import 'pages/auth/widgets/profile_page.dart';
+import 'pages/orders_page.dart';
+import 'pages/restaurants_page.dart';
 import 'pages/splash_video_screen.dart';
+import 'services/app_content_service.dart';
 import 'services/notifications/app_notification_service.dart';
 import 'services/session_manager.dart';
+import 'features/discovery/discovery_scope.dart';
+import 'features/discovery/discovery_pages.dart';
+import 'features/discovery/inbox_page.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (kIsWeb) usePathUrlStrategy();
   _bootstrapLog('Widgets binding initialized.');
   _configureGlobalErrorHandling();
   _bootstrapLog('Global error handling configured.');
@@ -42,8 +56,12 @@ Future<void> main() async {
 }
 
 Future<_StartupConfiguration> _prepareStartup() async {
-  final bootstrapResult = await _bootstrap();
-  final initialThemeMode = await ThemeController.loadInitialMode();
+  final results = await Future.wait<Object>([
+    _bootstrap(),
+    ThemeController.loadInitialMode(),
+  ]);
+  final bootstrapResult = results[0] as BootstrapResult;
+  final initialThemeMode = results[1] as ThemeMode;
   _bootstrapLog(
     'Bootstrap completed. ok=${bootstrapResult.ok}, '
     'message=${bootstrapResult.message ?? 'none'}.',
@@ -77,11 +95,32 @@ class _CustomerAppState extends State<CustomerApp> {
   late final ThemeController _themeController = ThemeController(
     initialMode: widget.initialThemeMode,
   );
+  CustomerWebRouter? _webRouter;
 
   @override
   void initState() {
     super.initState();
     unawaited(_localeController.initialize());
+    if (kIsWeb) clearOAuthCallbackParameters();
+    if (kIsWeb && widget.bootstrapResult.ok) {
+      final auth = Supabase.instance.client.auth;
+      final sessionManager = SessionManager.instance;
+      final router = CustomerWebRouter(
+        navigatorKey: SessionManager.navigatorKey,
+        initialSession: _routeSession(auth.currentSession),
+        sessionChanges: auth.onAuthStateChange.map(
+          (state) => _routeSession(state.session),
+        ),
+        validateSession: () async =>
+            _routeSession(await sessionManager.ensureValidSession()),
+        buildPage: _webPage,
+        onSessionReady: AppNotificationService
+            .instance.markUiReadyForNotificationNavigation,
+      );
+      _webRouter = router;
+      sessionManager.onLoginRequired = router.requireLogin;
+      AppNotificationService.instance.captureInitialWebLaunchNotificationTap();
+    }
     // FCM can deliver an initial-message tap before MaterialApp has created
     // its Navigator. Release the notification service's pending tap queue only
     // after that first frame, so startup/auth restoration cannot discard the
@@ -97,11 +136,18 @@ class _CustomerAppState extends State<CustomerApp> {
         return;
       }
       AppNotificationService.instance.markUiReadyForNotificationNavigation();
+      unawaited(AppNotificationService.instance.initialize());
     });
   }
 
   @override
   void dispose() {
+    if (_webRouter case final router?) {
+      if (SessionManager.instance.onLoginRequired == router.requireLogin) {
+        SessionManager.instance.onLoginRequired = null;
+      }
+      router.dispose();
+    }
     _localeController.dispose();
     _themeController.dispose();
     super.dispose();
@@ -117,10 +163,31 @@ class _CustomerAppState extends State<CustomerApp> {
           child: AnimatedBuilder(
             animation: Listenable.merge([_localeController, _themeController]),
             builder: (context, _) {
+              if (_webRouter case final router?) {
+                return MaterialApp.router(
+                  routerDelegate: router,
+                  routeInformationParser: const CustomerRouteParser(),
+                  scaffoldMessengerKey: ErrorLogger.scaffoldMessengerKey,
+                  debugShowCheckedModeBanner: false,
+                  builder: (context, child) => DiscoveryHost(child: child!),
+                  title: 'delivery-mat3mk',
+                  theme: AppTheme.light(),
+                  darkTheme: AppTheme.dark(),
+                  themeMode: _themeController.themeMode,
+                  themeAnimationStyle: AppMotion.overlayStyle(context),
+                  scrollBehavior: const _AppScrollBehavior(),
+                  locale: _localeController.locale,
+                  supportedLocales: AppLocalizations.supportedLocales,
+                  localizationsDelegates: _localizationsDelegates,
+                );
+              }
               return MaterialApp(
                 navigatorKey: SessionManager.navigatorKey,
                 scaffoldMessengerKey: ErrorLogger.scaffoldMessengerKey,
                 debugShowCheckedModeBanner: false,
+                builder: widget.bootstrapResult.ok
+                    ? (context, child) => DiscoveryHost(child: child!)
+                    : null,
                 title: 'delivery-mat3mk',
                 theme: AppTheme.light(),
                 darkTheme: AppTheme.dark(),
@@ -129,12 +196,7 @@ class _CustomerAppState extends State<CustomerApp> {
                 scrollBehavior: const _AppScrollBehavior(),
                 locale: _localeController.locale,
                 supportedLocales: AppLocalizations.supportedLocales,
-                localizationsDelegates: const [
-                  AppLocalizations.delegate,
-                  GlobalMaterialLocalizations.delegate,
-                  GlobalWidgetsLocalizations.delegate,
-                  GlobalCupertinoLocalizations.delegate,
-                ],
+                localizationsDelegates: _localizationsDelegates,
                 home: widget.bootstrapResult.ok
                     ? const _SessionGate()
                     : _BootstrapErrorScreen(
@@ -144,6 +206,74 @@ class _CustomerAppState extends State<CustomerApp> {
               );
             },
           ),
+        ),
+      ),
+    );
+  }
+}
+
+const _localizationsDelegates = [
+  AppLocalizations.delegate,
+  GlobalMaterialLocalizations.delegate,
+  GlobalWidgetsLocalizations.delegate,
+  GlobalCupertinoLocalizations.delegate,
+];
+
+CustomerRouteSession? _routeSession(Session? session) {
+  if (session == null) return null;
+  return (
+    userId: session.user.id,
+    expiresAt: DateTime.fromMillisecondsSinceEpoch(
+      (session.expiresAt ?? 0) * 1000,
+      isUtc: true,
+    ),
+  );
+}
+
+Widget _webPage(CustomerRoute route) => switch (route) {
+      CustomerRoute.home => const HomePage(),
+      CustomerRoute.login => const LoginPage(managedNavigation: true),
+      CustomerRoute.restaurants => const RestaurantsPage(),
+      CustomerRoute.search => const CatalogSearchPage(),
+      CustomerRoute.orders => const OrdersPage(),
+      CustomerRoute.profile => const ProfilePage(),
+      CustomerRoute.favorites => const FavoritesPage(),
+      CustomerRoute.notifications => const InboxPage(),
+      CustomerRoute.support => _webContent(
+          AppContentSection.supportSettings,
+          'drawer.support',
+        ),
+      CustomerRoute.privacy => _webContent(
+          AppContentSection.privacyPolicy,
+          'drawer.privacy',
+        ),
+      CustomerRoute.security => _webContent(
+          AppContentSection.securityPolicy,
+          'drawer.security',
+        ),
+      CustomerRoute.notFound => const _UnknownPage(),
+    };
+
+Widget _webContent(AppContentSection section, String titleKey) => Builder(
+      builder: (context) => AppContentPage(
+        section: section,
+        fallbackTitle: context.tr(titleKey),
+      ),
+    );
+
+class _UnknownPage extends StatelessWidget {
+  const _UnknownPage();
+
+  @override
+  Widget build(BuildContext context) {
+    final arabic = Localizations.localeOf(context).languageCode == 'ar';
+    return Scaffold(
+      appBar:
+          AppBar(title: Text(arabic ? 'الصفحة غير موجودة' : 'Page not found')),
+      body: Center(
+        child: TextButton(
+          onPressed: () => Navigator.of(context).maybePop(),
+          child: Text(arabic ? 'الصفحة الرئيسية' : 'Home'),
         ),
       ),
     );
@@ -264,17 +394,11 @@ Future<BootstrapResult> _bootstrap() async {
     return const BootstrapResult.fail('app.bootstrap_session_error');
   }
 
-  _bootstrapLog('Initializing notifications...');
+  // Restore pending error reports even when this launch has no new errors.
   try {
-    await AppNotificationService.instance.initialize();
-    _bootstrapLog('Notification service initialized.');
-  } catch (error, stack) {
-    _bootstrapLog('Notification service initialization failed: $error');
-    await ErrorLogger.logError(
-      module: 'bootstrap.notification_service.initialize',
-      error: error,
-      stack: stack,
-    );
+    await ErrorLogger.initialize();
+  } catch (_) {
+    _bootstrapLog('Error reporting initialization failed.');
   }
 
   return const BootstrapResult.ok();

@@ -1229,30 +1229,24 @@ function normalizeTargetPath(candidate) {
     return null;
   }
 
-  if (/^(?:https?:)?\/\//i.test(trimmed)) {
-    try {
-      const absolute = new URL(trimmed, self.location.origin);
-      if (absolute.origin !== self.location.origin) {
-        console.warn('[FCM][sw] Ignoring external notification URL:', trimmed);
-        return null;
-      }
-      return `${absolute.pathname || '/'}${absolute.search || ''}${absolute.hash || ''}`;
-    } catch (_) {
-      console.warn('[FCM][sw] Ignoring invalid notification URL:', trimmed);
-      return null;
-    }
-  }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
-    console.warn('[FCM][sw] Ignoring unsupported notification target:', trimmed);
+  const absolute = /^(?:https?:)?\/\//i.test(trimmed);
+  if (!absolute && /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    console.warn('[FCM][sw] Ignoring unsupported notification target.');
     return null;
   }
-  if (trimmed.startsWith('/')) {
-    return trimmed;
+
+  const path = absolute || trimmed.startsWith('/') ? trimmed : '/' + trimmed;
+  try {
+    const target = new URL(path, self.location.origin);
+    if (target.origin !== self.location.origin || target.pathname.startsWith('//')) {
+      console.warn('[FCM][sw] Ignoring external notification target.');
+      return null;
+    }
+    return (target.pathname || '/') + target.search + target.hash;
+  } catch (_) {
+    console.warn('[FCM][sw] Ignoring invalid notification target.');
+    return null;
   }
-  if (trimmed.startsWith('?') || trimmed.startsWith('#')) {
-    return `/${trimmed}`;
-  }
-  return `/${trimmed}`;
 }
 
 function toAbsoluteUrl(pathOrUrl) {

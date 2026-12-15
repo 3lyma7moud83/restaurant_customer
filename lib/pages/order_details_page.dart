@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/ui/app_motion.dart';
+import '../core/ui/app_loading.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -20,6 +21,7 @@ import '../core/theme/app_theme.dart';
 import '../core/ui/app_snackbar.dart';
 import '../core/ui/input_focus_guard.dart';
 import '../services/orders_service.dart';
+import 'delivery_issue_page.dart';
 import 'order_tracking_page.dart';
 
 class OrderDetailsPage extends StatefulWidget {
@@ -566,8 +568,9 @@ class _OrderDetailsPageState extends State<OrderDetailsPage> {
     }
 
     _deliveryConfirmationDialogOpen = true;
+    bool? reportIssue;
     try {
-      await showDeliveryConfirmationDialog(
+      reportIssue = await showDeliveryConfirmationDialog(
         context: context,
         order: order,
         onConfirm: confirmDeliveryReceived,
@@ -575,6 +578,12 @@ class _OrderDetailsPageState extends State<OrderDetailsPage> {
       );
     } finally {
       _deliveryConfirmationDialogOpen = false;
+    }
+    if (reportIssue == true && mounted) {
+      await Navigator.of(context).push<bool>(
+        AppTheme.platformPageRoute(
+            builder: (_) => DeliveryIssuePage(order: order)),
+      );
     }
   }
 
@@ -658,12 +667,13 @@ class _OrderDetailsPageState extends State<OrderDetailsPage> {
         centerTitle: true,
       ),
       body: AnimatedSwitcher(
+        layoutBuilder: AppShimmer.switcherLayout,
         duration:
             AppMotion.duration(context, const Duration(milliseconds: 220)),
-        child: _loading
-            ? const Center(
+        child: _loading && order == null
+            ? const AppPageSkeleton(
                 key: ValueKey('loading'),
-                child: CircularProgressIndicator(),
+                layout: AppSkeletonLayout.orderDetails,
               )
             : order == null
                 ? _OrderDetailsErrorState(

@@ -24,7 +24,10 @@ enum _AuthMode { login, register }
 enum _AuthAction { none, email, google }
 
 class LoginPage extends StatefulWidget {
-  const LoginPage({super.key});
+  const LoginPage({super.key, this.managedNavigation = false});
+
+  /// Routes managed by the web router react to the auth event themselves.
+  final bool managedNavigation;
 
   @override
   State<LoginPage> createState() => _LoginPageState();
@@ -310,6 +313,9 @@ class _LoginPageState extends State<LoginPage>
       return;
     }
 
+    if (widget.managedNavigation) {
+      return;
+    }
     final navigator = Navigator.of(context);
     if (navigator.canPop()) {
       navigator.pop();

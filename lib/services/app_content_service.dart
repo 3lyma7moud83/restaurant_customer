@@ -256,8 +256,8 @@ class AppContentService {
     AppContentSection.appSettings: _FallbackContent(
       titleAr: 'رقم الإصدار',
       titleEn: 'App Version',
-      contentAr: 'v1.0.0',
-      contentEn: 'v1.0.0',
+      contentAr: '',
+      contentEn: '',
     ),
   };
 }

@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import '../ui/app_motion.dart';
+import '../ui/app_design.dart';
 
 class AppTheme {
   AppTheme._();
@@ -67,6 +68,90 @@ class AppTheme {
     );
   }
 
+  static ThemeData _refine(ThemeData theme) {
+    final scheme = theme.colorScheme;
+    final buttonShape = RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppDesign.buttonRadius));
+    ButtonStyle buttons(ButtonStyle? style) =>
+        (style ?? const ButtonStyle()).copyWith(
+          minimumSize: const WidgetStatePropertyAll(
+              Size.fromHeight(AppDesign.controlHeight)),
+          shape: WidgetStatePropertyAll(buttonShape),
+          elevation: const WidgetStatePropertyAll(0),
+        );
+    final input = theme.inputDecorationTheme;
+    InputBorder? field(InputBorder? border) => border is OutlineInputBorder
+        ? border.copyWith(
+            borderRadius: BorderRadius.circular(AppDesign.fieldRadius))
+        : border;
+    final fieldShape = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(AppDesign.fieldRadius),
+      borderSide: BorderSide(color: scheme.error),
+    );
+    return theme.copyWith(
+      appBarTheme: theme.appBarTheme.copyWith(
+        titleTextStyle: theme.appBarTheme.titleTextStyle
+            ?.copyWith(fontSize: 20, fontWeight: FontWeight.w700),
+      ),
+      popupMenuTheme: theme.popupMenuTheme.copyWith(
+        elevation: 4,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppDesign.fieldRadius)),
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+          style: buttons(theme.elevatedButtonTheme.style)),
+      filledButtonTheme:
+          FilledButtonThemeData(style: buttons(theme.filledButtonTheme.style)),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+          style: buttons(theme.outlinedButtonTheme.style)),
+      textButtonTheme: TextButtonThemeData(
+          style: (theme.textButtonTheme.style ?? const ButtonStyle()).copyWith(
+        minimumSize: const WidgetStatePropertyAll(Size(48, 48)),
+        shape: WidgetStatePropertyAll(buttonShape),
+      )),
+      iconButtonTheme: IconButtonThemeData(
+          style: (theme.iconButtonTheme.style ?? const ButtonStyle()).copyWith(
+        minimumSize: const WidgetStatePropertyAll(Size(48, 48)),
+        iconSize: const WidgetStatePropertyAll(22),
+      )),
+      dialogTheme: theme.dialogTheme.copyWith(
+        elevation: 4,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppDesign.dialogRadius)),
+      ),
+      bottomSheetTheme: theme.bottomSheetTheme.copyWith(
+        elevation: 0,
+        modalElevation: 4,
+        showDragHandle: true,
+        shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(
+                top: Radius.circular(AppDesign.sheetRadius))),
+      ),
+      cardTheme: theme.cardTheme.copyWith(
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppDesign.cardRadius)),
+      ),
+      listTileTheme: theme.listTileTheme.copyWith(
+        minTileHeight: 56,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppDesign.fieldRadius)),
+      ),
+      inputDecorationTheme: input.copyWith(
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        border: field(input.border),
+        enabledBorder: field(input.enabledBorder),
+        focusedBorder: field(input.focusedBorder),
+        disabledBorder: field(input.disabledBorder),
+        errorBorder: fieldShape,
+        focusedErrorBorder: fieldShape,
+      ),
+      dividerTheme: theme.dividerTheme
+          .copyWith(thickness: .6, color: scheme.outlineVariant),
+    );
+  }
+
   static ThemeData light() {
     final colorScheme = ColorScheme.fromSeed(
       seedColor: primary,
@@ -124,7 +209,7 @@ class AppTheme {
       ),
     );
 
-    return base.copyWith(
+    return _refine(base.copyWith(
       extensions: const <ThemeExtension<dynamic>>[
         AppThemeColors.light,
       ],
@@ -352,7 +437,7 @@ class AppTheme {
         }),
       ),
       pageTransitionsTheme: AppMotion.pageTransitionsTheme,
-    );
+    ));
   }
 
   static ThemeData dark() {
@@ -401,7 +486,7 @@ class AppTheme {
             fontWeight: FontWeight.w800,
           ),
         );
-    return base.copyWith(
+    return _refine(base.copyWith(
       extensions: const <ThemeExtension<dynamic>>[
         AppThemeColors.dark,
       ],
@@ -595,7 +680,7 @@ class AppTheme {
         thumbColor: WidgetStatePropertyAll(darkMuted.withValues(alpha: 0.45)),
       ),
       pageTransitionsTheme: AppMotion.pageTransitionsTheme,
-    );
+    ));
   }
 }
 

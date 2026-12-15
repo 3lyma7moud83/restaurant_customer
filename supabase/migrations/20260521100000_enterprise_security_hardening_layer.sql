@@ -1768,6 +1768,7 @@ as $$
 declare
   v_actor uuid := auth.uid();
   v_rows integer := 0;
+  v_updated_rows integer;
 begin
   if v_actor is null then
     raise exception 'not_authenticated' using errcode = '42501';
@@ -1800,7 +1801,8 @@ begin
     update public.managers
     set is_disabled = coalesce(p_disable, true), updated_at = timezone('utc', now())
     where restaurant_id = p_restaurant_id;
-    get diagnostics v_rows = greatest(v_rows, row_count);
+    get diagnostics v_updated_rows = row_count;
+    v_rows := greatest(v_rows, v_updated_rows);
   exception
     when undefined_column then
       null;
@@ -1810,7 +1812,8 @@ begin
     update public.managers
     set disabled = coalesce(p_disable, true), updated_at = timezone('utc', now())
     where restaurant_id = p_restaurant_id;
-    get diagnostics v_rows = greatest(v_rows, row_count);
+    get diagnostics v_updated_rows = row_count;
+    v_rows := greatest(v_rows, v_updated_rows);
   exception
     when undefined_column then
       null;

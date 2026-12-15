@@ -54,13 +54,15 @@ class CategoriesService {
         scope: user,
         key: key,
         ttl: _cacheTtl,
+        allowStaleOnError: true,
         forceRefresh: forceRefresh,
         isCurrent: () => (_client.auth.currentUser?.id ?? 'anonymous') == user,
         load: () => _fetchByRestaurant(
-            restaurantId: restaurantId,
-            managerId: managerId,
-            page: page,
-            pageSize: pageSize));
+                restaurantId: restaurantId,
+                managerId: managerId,
+                page: page,
+                pageSize: pageSize)
+            .timeout(const Duration(seconds: 12)));
   }
 
   static Future<List<Map<String, dynamic>>> _fetchByRestaurant(

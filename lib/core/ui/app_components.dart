@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'app_motion.dart';
+import 'app_design.dart';
 
 import 'input_focus_guard.dart';
 import '../theme/app_theme.dart';
@@ -86,7 +87,7 @@ class AppCard extends StatelessWidget {
     required this.child,
     this.padding = const EdgeInsets.all(20),
     this.margin,
-    this.radius = 28,
+    this.radius = AppDesign.cardRadius,
     this.backgroundColor,
     this.borderColor,
     this.gradient,
@@ -114,13 +115,7 @@ class AppCard extends StatelessWidget {
         border: Border.all(
           color: borderColor ?? Theme.of(context).colorScheme.outlineVariant,
         ),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x12000000),
-            blurRadius: 28,
-            offset: Offset(0, 16),
-          ),
-        ],
+        boxShadow: AppDesign.shadows(Theme.of(context).colorScheme.shadow),
       ),
       child: child,
     );
@@ -136,8 +131,8 @@ class AppButton extends StatefulWidget {
     this.icon,
     this.loading = false,
     this.expand = true,
-    this.height = 56,
-    this.radius = 22,
+    this.height = AppDesign.controlHeight,
+    this.radius = AppDesign.buttonRadius,
     this.padding,
   });
 

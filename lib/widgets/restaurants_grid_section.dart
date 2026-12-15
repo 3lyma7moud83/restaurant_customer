@@ -6,9 +6,11 @@ import '../core/localization/app_localizations.dart';
 import '../core/theme/app_theme.dart';
 import '../core/ui/app_motion.dart';
 import '../core/ui/app_components.dart';
+import '../core/ui/app_loading.dart';
 import '../services/restaurant_feed_utils.dart';
 import '../services/restaurants_service.dart';
 import 'restaurant_card_components.dart';
+import '../features/discovery/favorite_button.dart';
 
 typedef RestaurantContextAction = void Function(
   BuildContext context,
@@ -69,41 +71,51 @@ class RestaurantsGridSection extends StatefulWidget {
           maxWidth: constraints.maxWidth,
         );
         final Widget content;
-        if (loading) {
-          content = RestaurantGridSkeleton(
+        if (loading && restaurants.isEmpty) {
+          content = AppShimmer(
+              child: RestaurantGridSkeleton(
             key: ValueKey(loadingSkeletonKey),
             crossAxisCount: crossAxisCount,
             mainAxisSpacing: gridMetrics.mainAxisSpacing,
             crossAxisSpacing: gridMetrics.crossAxisSpacing,
             childAspectRatio: childAspectRatio,
             padding: EdgeInsets.only(bottom: gridMetrics.bottomPadding),
-          );
-        } else if (hasError) {
+          ));
+        } else if (hasError && restaurants.isEmpty) {
           content = KeyedSubtree(
             key: ValueKey(errorKey),
             child: errorStateBuilder(context),
           );
         } else {
-          content = _SearchFilteredRestaurants(
-            enteredIds: enteredIds,
-            key: ValueKey(gridKey),
-            constraints: constraints,
-            crossAxisCount: crossAxisCount,
-            restaurants: restaurants,
-            searchQueryListenable: searchQueryListenable,
-            onRefresh: onRefresh,
-            gridMetrics: gridMetrics,
-            childAspectRatio: childAspectRatio,
-            customerLat: customerLat,
-            customerLng: customerLng,
-            emptyKey: emptyKey,
-            emptyStateBuilder: emptyStateBuilder,
-            onTap: onRestaurantTap,
-            onInfoTap: onRestaurantInfoTap,
-          );
+          content = Column(children: [
+            if (hasError)
+              AppLoadError(
+                  message: AppLoadError.messageFor(context),
+                  onRetry: onRefresh),
+            Expanded(
+                key: const ValueKey('feed-content'),
+                child: _SearchFilteredRestaurants(
+                  enteredIds: enteredIds,
+                  key: ValueKey(gridKey),
+                  constraints: constraints,
+                  crossAxisCount: crossAxisCount,
+                  restaurants: restaurants,
+                  searchQueryListenable: searchQueryListenable,
+                  onRefresh: onRefresh,
+                  gridMetrics: gridMetrics,
+                  childAspectRatio: childAspectRatio,
+                  customerLat: customerLat,
+                  customerLng: customerLng,
+                  emptyKey: emptyKey,
+                  emptyStateBuilder: emptyStateBuilder,
+                  onTap: onRestaurantTap,
+                  onInfoTap: onRestaurantInfoTap,
+                )),
+          ]);
         }
 
         return AnimatedSwitcher(
+          layoutBuilder: AppShimmer.switcherLayout,
           duration: AppMotion.duration(context, AppMotion.contentDuration),
           switchInCurve: Curves.easeOutCubic,
           switchOutCurve: Curves.easeOutCubic,
@@ -112,6 +124,27 @@ class RestaurantsGridSection extends StatefulWidget {
       },
     );
   }
+}
+
+/// Uses the exact same responsive card metrics as the real restaurant feed.
+class RestaurantFeedLoading extends StatelessWidget {
+  const RestaurantFeedLoading({super.key});
+  @override
+  Widget build(BuildContext context) =>
+      LayoutBuilder(builder: (context, constraints) {
+        final count = RestaurantFeedUtils.calcGridCount(constraints.maxWidth);
+        final metrics = _RestaurantGridMetrics.fromConstraints(
+            constraints: constraints, crossAxisCount: count);
+        return AppShimmer(
+            child: RestaurantGridSkeleton(
+          crossAxisCount: count,
+          childAspectRatio: RestaurantFeedUtils.cardAspectRatioFor(
+              crossAxisCount: count, maxWidth: constraints.maxWidth),
+          mainAxisSpacing: metrics.mainAxisSpacing,
+          crossAxisSpacing: metrics.crossAxisSpacing,
+          padding: EdgeInsets.only(bottom: metrics.bottomPadding),
+        ));
+      });
 }
 
 class _RestaurantsGridSectionState extends State<RestaurantsGridSection> {
@@ -267,6 +300,8 @@ class _RestaurantGrid extends StatelessWidget {
         restaurantId.isEmpty ? 'restaurant-index-$index' : restaurantId,
       ),
       child: RestaurantListCard(
+        favoriteAction:
+            FavoriteButton(kind: 'restaurant', targetId: restaurantId),
         name: RestaurantsService.cardNameOf(restaurant),
         imageUrl: RestaurantsService.cardImageOf(restaurant),
         deliveryMinutes: presentation.deliveryMinutes,

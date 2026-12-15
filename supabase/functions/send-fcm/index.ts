@@ -1,3 +1,4 @@
+import { tokenInvalidationOutcome, preferredFcmFailure, authorizeServiceRequest, classifyFcmError, redactNotificationDiagnostics, retryDelaySeconds as providerRetryDelaySeconds, safeDiagnosticError, safeFcmResponse, uniqueRegistrationTokens } from "../_shared/notification_security.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.8";
 import {
   OAuthAccessTokenCache,
@@ -166,7 +167,7 @@ async function finishCashierQueue(
     processing_started_at: null,
   };
   if (args.status === "sent") patch.sent_at = now;
-  if (args.status === "retry") patch.next_retry_at = computeNextRetryAt(args.attempts);
+  if (args.status === "retry") patch.next_retry_at = computeNextRetryAt(args.attempts, args.error);
   const { error } = await supabase.from("queue_cashier_fcm").update(patch)
     .eq("id", row.id).eq("status", "processing");
   if (error) throw new Error("cashier_queue_finish_failed:" + error.message);
@@ -188,7 +189,7 @@ async function processCashierQueue(row: CashierQueueRow, fcmUrl: string, accessT
     .eq("cashier_id", row.cashier_id).eq("is_active", true).eq("is_valid", true)
     .is("invalidated_at", null).order("updated_at", { ascending: false });
   if (tokenError) throw new Error("cashier_tokens_load_failed:" + tokenError.message);
-  const tokens = ((rawTokens ?? []) as CashierTokenRow[]).filter((token) => sanitizeText(token.token).length > 0);
+  const tokens = uniqueRegistrationTokens(((rawTokens ?? []) as CashierTokenRow[]).filter((token) => sanitizeText(token.token).length > 0), (token) => token.token);
   if (!tokens.length) {
     const status = attempts >= row.max_attempts ? "failed" : "retry";
     await finishCashierQueue(row, { status, attempts, error: "no_active_cashier_tokens", response: null });
@@ -209,7 +210,7 @@ async function processCashierQueue(row: CashierQueueRow, fcmUrl: string, accessT
       result = await sendHttpV1(fcmUrl, accessToken, buildMessagePayload({ token, content }));
     } catch (error) {
       result = { ok: false, invalidToken: false, retryable: true, statusCode: 0,
-        errorMessage: error instanceof Error ? error.message : "cashier_fcm_network_error",
+        errorMessage: safeDiagnosticError(error),
         requestPayload: {}, responsePayload: {} };
     }
     responses.push({ token_id: token.id, ok: result.ok, status_code: result.statusCode, error: result.errorMessage });
@@ -219,16 +220,20 @@ async function processCashierQueue(row: CashierQueueRow, fcmUrl: string, accessT
       delivery_status: result.ok ? "sent" : "failed", error_message: result.errorMessage,
     });
     if (result.ok) { sent++; continue; }
-    failed++; lastError = result.errorMessage ?? "cashier_fcm_delivery_failed";
+    failed++; lastError = preferredFcmFailure(lastError, result.errorMessage ?? "cashier_fcm_delivery_failed");
     retryable = retryable || result.retryable;
     const patch: Record<string, unknown> = {
       failure_count: (token.failure_count ?? 0) + 1, updated_at: new Date().toISOString(),
     };
     if (result.invalidToken) {
-      invalid++;
       patch.is_active = false; patch.is_valid = false; patch.invalidated_at = new Date().toISOString();
     }
-    await supabase.from("cashier_device_tokens").update(patch).eq("id", token.id).eq("cashier_id", row.cashier_id);
+    const tokenUpdate = await supabase.from("cashier_device_tokens").update(patch).eq("id", token.id).eq("cashier_id", row.cashier_id).eq("token", token.token).eq("is_active", true).select("id");
+    if (result.invalidToken) {
+      const outcome = tokenInvalidationOutcome(tokenUpdate);
+      console.info("[send-fcm][cashier]", outcome);
+      if (outcome.applied) invalid++;
+    }
   }
   const status = sent > 0 ? "sent" : (retryable && attempts < row.max_attempts ? "retry" : "failed");
   await finishCashierQueue(row, { status, attempts, error: sent && failed ? "partial_failed" : lastError, response: { deliveries: responses } });
@@ -261,7 +266,7 @@ type AdminQueueRow = {
 async function finishAdminQueue(row: AdminQueueRow, status: "pending" | "sent" | "failed", attempts: number, errorMessage: string | null): Promise<void> {
   const now = new Date().toISOString();
   const patch: Record<string, unknown> = { status, attempt_count: attempts, last_error: errorMessage, last_attempt_at: now, updated_at: now };
-  if (status === "pending") patch.next_retry_at = computeNextRetryAt(attempts);
+  if (status === "pending") patch.next_retry_at = computeNextRetryAt(attempts, errorMessage);
   if (status === "sent") patch.sent_at = now;
   const { error } = await supabase.from("queue_admin_fcm").update(patch).eq("id", row.id).eq("status", "processing");
   if (error) throw new Error("admin_queue_finish_failed:" + error.message);
@@ -272,7 +277,7 @@ async function processAdminQueue(row: AdminQueueRow, fcmUrl: string, accessToken
     .select("id,token,platform,android_version,manufacturer,supports_http_v1,is_active,failure_count")
     .eq("admin_id", row.admin_id).eq("is_active", true).order("updated_at", { ascending: false });
   if (tokenError) throw new Error("admin_tokens_load_failed:" + tokenError.message);
-  const tokens = ((rawTokens ?? []) as Array<TokenRow & { failure_count: number }>).filter((token) => sanitizeText(token.token).length > 0);
+  const tokens = uniqueRegistrationTokens(((rawTokens ?? []) as Array<TokenRow & { failure_count: number }>).filter((token) => sanitizeText(token.token).length > 0), (token) => token.token);
   if (!tokens.length) {
     const status = attempts >= 6 ? "failed" : "pending";
     await finishAdminQueue(row, status, attempts, "no_active_admin_tokens");
@@ -286,12 +291,17 @@ async function processAdminQueue(row: AdminQueueRow, fcmUrl: string, accessToken
   for (const token of tokens) {
     let result: DispatchResult;
     try { result = await sendHttpV1(fcmUrl, accessToken, buildMessagePayload({ token, content })); }
-    catch (error) { result = { ok: false, invalidToken: false, retryable: true, statusCode: 0, errorMessage: error instanceof Error ? error.message : "admin_fcm_network_error", requestPayload: {}, responsePayload: {} }; }
+    catch (error) { result = { ok: false, invalidToken: false, retryable: true, statusCode: 0, errorMessage: safeDiagnosticError(error), requestPayload: {}, responsePayload: {} }; }
     if (result.ok) { sent++; continue; }
-    failed++; lastError = result.errorMessage ?? "admin_fcm_delivery_failed"; retryable = retryable || result.retryable;
+    failed++; lastError = preferredFcmFailure(lastError, result.errorMessage ?? "admin_fcm_delivery_failed"); retryable = retryable || result.retryable;
     const patch: Record<string, unknown> = { failure_count: (token.failure_count ?? 0) + 1, updated_at: new Date().toISOString() };
-    if (result.invalidToken) { invalid++; patch.is_active = false; patch.invalidated_at = new Date().toISOString(); }
-    await supabase.from("admin_device_tokens").update(patch).eq("id", token.id).eq("admin_id", row.admin_id);
+    if (result.invalidToken) { patch.is_active = false; patch.invalidated_at = new Date().toISOString(); }
+    const tokenUpdate = await supabase.from("admin_device_tokens").update(patch).eq("id", token.id).eq("admin_id", row.admin_id).eq("token", token.token).eq("is_active", true).select("id");
+    if (result.invalidToken) {
+      const outcome = tokenInvalidationOutcome(tokenUpdate);
+      console.info("[send-fcm][admin]", outcome);
+      if (outcome.applied) invalid++;
+    }
   }
   const status = sent > 0 ? "sent" : (retryable && attempts < 6 ? "pending" : "failed");
   await finishAdminQueue(row, status, attempts, sent && failed ? "partial_failed" : lastError);
@@ -325,35 +335,40 @@ async function processAdminTarget(id: string | null, limit: number): Promise<Rec
 type ManagerQueueRow = { id:string; manager_notification_id:string; manager_id:string; status:string; attempts:number; max_attempts:number; last_error:string|null; next_retry_at:string; processing_started_at:string|null; processor_id:string|null };
 type ManagerNotificationRow = { id:string; manager_id:string; title:string; body:string; type:string; data:Record<string,unknown>|null };
 function managerQueueId(value:unknown):string|null { const v=sanitizeText(value); return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v)?v:null; }
-function hasAnonJwt(token:string|null):boolean { if(!token)return false; const raw=base64UrlDecode(token.split(".")[1]??""); if(!raw)return false; try{return JSON.parse(raw).role==="anon";}catch{return false;} }
+
 async function managerTiming(row:ManagerQueueRow, phase:string, details:Record<string,unknown>, tokenId?:string, elapsed?:number):Promise<void> {
  const {error}=await supabase.from("manager_fcm_timing_events").insert({queue_id:row.id,notification_id:row.manager_notification_id,manager_id:row.manager_id,token_id:tokenId??null,phase,elapsed_ms:elapsed??null,details});
- if(error) console.error("[send-fcm][manager] timing failed",error.message);
+ if(error) console.error("[send-fcm][manager] timing failed",safeDiagnosticError(error));
 }
 async function finishManager(row:ManagerQueueRow,status:"sent"|"retry"|"failed",reason:string|null):Promise<void> {
  const now=new Date().toISOString();
  const patch:Record<string,unknown>={status,last_error:reason,updated_at:now,processing_started_at:null,processor_id:null};
  if(status==="sent"){patch.sent_at=now;patch.next_retry_at=now;}
- if(status==="retry")patch.next_retry_at=computeNextRetryAt(row.attempts);
+ if(status==="retry")patch.next_retry_at=computeNextRetryAt(row.attempts, reason);
  if(status==="failed"){patch.failed_at=now;patch.next_retry_at=now;}
  const {error}=await supabase.from("queue_manager_fcm").update(patch).eq("id",row.id).eq("status","processing").eq("processor_id",WORKER_ID);
  if(error) throw new Error("manager_queue_finish_failed:"+error.message);
 }
 async function processManager(row:ManagerQueueRow,fcmUrl:string,accessToken:string):Promise<Record<string,unknown>> {
  const {data:notification,error:notificationError}=await supabase.from("manager_notifications").select("id,manager_id,title,body,type,data").eq("id",row.manager_notification_id).eq("manager_id",row.manager_id).maybeSingle();
- if(notificationError||!notification){const reason=notificationError?.message??"manager_notification_not_found";await finishManager(row,"failed",reason);return {queue_id:row.id,status:"failed"};}
+ if(notificationError||!notification){const reason=notificationError ? safeDiagnosticError(notificationError) : "manager_notification_not_found";await finishManager(row,"failed",reason);return {queue_id:row.id,status:"failed"};}
  const {data:tokenRows,error:tokenError}=await supabase.from("manager_device_tokens").select("id,token,platform,android_version,manufacturer,supports_http_v1,is_active,fail_count").eq("manager_id",row.manager_id).eq("is_active",true).order("updated_at",{ascending:false});
  if(tokenError) throw new Error("manager_tokens_load_failed:"+tokenError.message);
- const tokens=(tokenRows??[]).filter((t:TokenRow)=>sanitizeText(t.token).length>0) as Array<TokenRow&{fail_count:number}>;
+ const tokens = uniqueRegistrationTokens((tokenRows ?? []) as Array<TokenRow & { fail_count: number }>, (t) => t.token);
  if(!tokens.length){const status=row.attempts>=row.max_attempts?"failed":"retry";await finishManager(row,status,"no_active_manager_tokens");await managerTiming(row,"EDGE_NO_ACTIVE_TOKENS",{status});return {queue_id:row.id,status};}
  const n=notification as ManagerNotificationRow; const content=resolveNotificationContent({title:n.title,body:n.body,type:n.type,data:{...safeRecord(n.data),notification_id:n.id}});
  let sent=0,failed=0,invalid=0,retryable=false,lastError:string|null=null;
- for(const token of tokens){const began=Date.now();let result:DispatchResult;try{result=await sendHttpV1(fcmUrl,accessToken,buildMessagePayload({token,content}));}catch(error){result={ok:false,invalidToken:false,retryable:true,statusCode:0,errorMessage:error instanceof Error?error.message:"manager_fcm_network_error",requestPayload:{},responsePayload:{}};}const elapsed=Date.now()-began;
+ for(const token of tokens){const began=Date.now();let result:DispatchResult;try{result=await sendHttpV1(fcmUrl,accessToken,buildMessagePayload({token,content}));}catch(error){result={ok:false,invalidToken:false,retryable:true,statusCode:0,errorMessage:safeDiagnosticError(error),requestPayload:{},responsePayload:{}};}const elapsed=Date.now()-began;
   await managerTiming(row,result.ok?"EDGE_FCM_SENT":"EDGE_FCM_FAILED",{status_code:result.statusCode,invalid_token:result.invalidToken,retryable:result.retryable,error:result.errorMessage},token.id,elapsed);
-  if(result.ok){sent++;continue;} failed++;lastError=result.errorMessage??"manager_fcm_delivery_failed";retryable=retryable||result.retryable;
+  if(result.ok){sent++;continue;} failed++;lastError = preferredFcmFailure(lastError, result.errorMessage ?? "manager_fcm_delivery_failed");retryable=retryable||result.retryable;
   const update:Record<string,unknown>={fail_count:(token.fail_count??0)+1,updated_at:new Date().toISOString()};
-  if(result.invalidToken){invalid++;update.is_active=false;update.invalidated_at=new Date().toISOString();update.invalidation_reason="fcm_invalid_token";}
-  await supabase.from("manager_device_tokens").update(update).eq("id",token.id).eq("manager_id",row.manager_id).eq("is_active",true);
+  if(result.invalidToken){update.is_active=false;update.invalidated_at=new Date().toISOString();update.invalidation_reason="fcm_invalid_token";}
+  const tokenUpdate = await supabase.from("manager_device_tokens").update(update).eq("id",token.id).eq("manager_id", row.manager_id).eq("token", token.token).eq("is_active", true).select("id");
+    if (result.invalidToken) {
+      const outcome = tokenInvalidationOutcome(tokenUpdate);
+      console.info("[send-fcm][manager]", outcome);
+      if (outcome.applied) invalid++;
+    }
  }
  const status=sent>0?"sent":(retryable&&row.attempts<row.max_attempts?"retry":"failed");await finishManager(row,status,sent&&failed?"partial_failed":lastError);return {queue_id:row.id,status,sent,failed,invalid_tokens:invalid};
 }
@@ -487,99 +502,19 @@ function extractBearerToken(value: string | null): string | null {
   return normalized;
 }
 
-function constantTimeEqual(left: string, right: string): boolean {
-  const leftBytes = new TextEncoder().encode(left);
-  const rightBytes = new TextEncoder().encode(right);
-  const maxLength = Math.max(leftBytes.length, rightBytes.length);
-  let diff = leftBytes.length ^ rightBytes.length;
-  for (let index = 0; index < maxLength; index += 1) {
-    const leftByte = index < leftBytes.length ? leftBytes[index] : 0;
-    const rightByte = index < rightBytes.length ? rightBytes[index] : 0;
-    diff |= leftByte ^ rightByte;
-  }
-  return diff === 0;
-}
 
-function base64UrlDecode(segment: string): string | null {
-  try {
-    const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
-    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
-    return atob(padded);
-  } catch {
-    return null;
-  }
-}
-
-function hasServiceRoleJwtClaims(token: string): boolean {
-  const parts = token.split(".");
-  if (parts.length < 2) return false;
-  const payloadJson = base64UrlDecode(parts[1]);
-  if (!payloadJson) return false;
-  try {
-    const payload = JSON.parse(payloadJson) as Record<string, unknown>;
-    const role = String(payload.role ?? "").trim().toLowerCase();
-    return role === "service_role";
-  } catch {
-    return false;
-  }
-}
-
-function resolveSuppliedSharedSecret(
-  req: Request,
-  bearerToken: string | null,
-): string | null {
-  for (
-    const headerName of [
-      "x-driver-fcm-secret",
-      "x-notification-dispatch-secret",
-      "x-process-notifications-secret",
-    ]
-  ) {
-    const value = req.headers.get(headerName)?.trim();
-    if (value) return value;
-  }
-  return bearerToken;
-}
 
 function authorizeRequest(req: Request): RequestAuthorization {
-  const bearerToken = extractBearerToken(req.headers.get("authorization"));
-  const sharedSecret = optionalEnv("DRIVER_FCM_SHARED_SECRET") ??
-    optionalEnv("PROCESS_NOTIFICATIONS_SHARED_SECRET");
-  const suppliedSharedSecret = resolveSuppliedSharedSecret(req, bearerToken);
-  const sharedSecretMatches = Boolean(
-    sharedSecret &&
-      suppliedSharedSecret &&
-      constantTimeEqual(suppliedSharedSecret, sharedSecret),
-  );
-
-  if (bearerToken && constantTimeEqual(bearerToken, SERVICE_ROLE_KEY)) {
-    return { ok: true, mode: "service_role" };
-  }
-
-  // Gateway JWT validation still applies before this handler runs.
-  if (bearerToken && hasServiceRoleJwtClaims(bearerToken)) {
-    return { ok: true, mode: "service_role" };
-  }
-
-  if (sharedSecretMatches) {
-    return { ok: true, mode: "shared_secret" };
-  }
-
-  if (!sharedSecret) {
-    return {
-      ok: false,
-      mode: null,
-      reason: "service role bearer token is required",
-    };
-  }
-
-  return {
-    ok: false,
-    mode: null,
-    reason: "service role bearer or shared secret is required",
-  };
+  return authorizeServiceRequest(req, {
+    serviceRoleKey: SERVICE_ROLE_KEY,
+    supabaseUrl: SUPABASE_URL,
+    sharedSecrets: [
+      optionalEnv("NOTIFICATION_DISPATCH_SHARED_SECRET"),
+      optionalEnv("PROCESS_NOTIFICATIONS_SHARED_SECRET"),
+      optionalEnv("DRIVER_FCM_SHARED_SECRET"),
+    ],
+  });
 }
-
 function normalizePrivateKey(raw: string): string {
   return raw.replace(/\\n/g, "\n").trim();
 }
@@ -665,13 +600,11 @@ function isPoisonPayload(payload: Record<string, unknown>): boolean {
   return driverId.length === 0 || notificationId.length === 0;
 }
 
-function computeNextRetryAt(attempts: number): string {
+function computeNextRetryAt(attempts: number, reason: string | null = null): string {
   const boundedAttempt = Math.min(Math.max(attempts, 1), 8);
-  const base = Math.min(300, 2 ** boundedAttempt);
-  const jitter = Math.floor(Math.random() * 8);
-  return new Date(Date.now() + (base + jitter) * 1000).toISOString();
+  const backoff = Math.min(300, 2 ** boundedAttempt) + Math.floor(Math.random() * 8);
+  return new Date(Date.now() + Math.max(backoff, providerRetryDelaySeconds(reason)) * 1000).toISOString();
 }
-
 function resolveClickAction(
   data: Record<string, unknown>,
   fallbackRoute: string,
@@ -1102,73 +1035,30 @@ async function getAccessToken(serviceAccount: ServiceAccount): Promise<string> {
   });
 }
 
-function parseFcmResponseError(responseJson: Record<string, unknown>): {
-  invalidToken: boolean;
-  retryable: boolean;
-  message: string;
-} {
-  const root = (responseJson ?? {}) as Record<string, unknown>;
-  const error = (root.error ?? {}) as Record<string, unknown>;
-  const status = String(error.status ?? "").toUpperCase();
-  const message = sanitizeText(error.message) || "FCM request failed";
-
-  const invalidToken = status === "NOT_FOUND" ||
-    status === "INVALID_ARGUMENT" ||
-    message.includes("UNREGISTERED");
-
-  const retryable = [
-    "UNAVAILABLE",
-    "DEADLINE_EXCEEDED",
-    "ABORTED",
-    "INTERNAL",
-    "RESOURCE_EXHAUSTED",
-    "UNKNOWN",
-  ].includes(status);
-
-  return { invalidToken, retryable, message };
+function parseFcmResponseError(responseJson: Record<string, unknown>, statusCode = 0, retryAfter: string | null = null) {
+  return classifyFcmError(responseJson, statusCode, retryAfter);
 }
-
-async function sendHttpV1(
-  fcmUrl: string,
-  accessToken: string,
-  payload: Record<string, unknown>,
-): Promise<DispatchResult> {
-  const response = await fetch(fcmUrl, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json; charset=UTF-8",
-    },
-    body: JSON.stringify(payload),
-  });
-
-  const responseJson = await response.json().catch(
-    () => ({} as Record<string, unknown>),
-  );
-  if (response.ok) {
-    return {
-      ok: true,
-      invalidToken: false,
-      retryable: false,
-      statusCode: response.status,
-      errorMessage: null,
-      requestPayload: payload,
-      responsePayload: responseJson as Record<string, unknown>,
-    };
+async function sendHttpV1(fcmUrl: string, accessToken: string, payload: Record<string, unknown>): Promise<DispatchResult> {
+  const requestPayload = redactNotificationDiagnostics(payload) as Record<string, unknown>;
+  try {
+    const response = await fetch(fcmUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json; charset=UTF-8" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
+    });
+    const body = await response.json().catch(() => ({}));
+    const responsePayload = safeFcmResponse(body, response.status);
+    if (response.ok) return { ok: true, invalidToken: false, retryable: false, statusCode: response.status,
+      errorMessage: null, requestPayload, responsePayload };
+    const parsed = parseFcmResponseError(body, response.status, response.headers.get("retry-after"));
+    return { ok: false, invalidToken: parsed.invalidToken, retryable: parsed.retryable, statusCode: response.status,
+      errorMessage: parsed.message, requestPayload, responsePayload };
+  } catch {
+    return { ok: false, invalidToken: false, retryable: true, statusCode: 0,
+      errorMessage: "FCM:NETWORK_ERROR", requestPayload, responsePayload: {} };
   }
-
-  const parsed = parseFcmResponseError(responseJson as Record<string, unknown>);
-  return {
-    ok: false,
-    invalidToken: parsed.invalidToken,
-    retryable: parsed.retryable,
-    statusCode: response.status,
-    errorMessage: parsed.message,
-    requestPayload: payload,
-    responsePayload: responseJson as Record<string, unknown>,
-  };
 }
-
 async function claimQueue(args: {
   limit: number;
   processSingleQueueId: number | null;
@@ -1194,11 +1084,11 @@ async function loadActiveTokens(driverId: string): Promise<TokenRow[]> {
 
   if (error) throw error;
   const rows = (data ?? []) as TokenRow[];
-  return rows.filter((row) => sanitizeText(row.token).length > 0);
+  return uniqueRegistrationTokens(rows, (row) => row.token);
 }
 
-async function deactivateInvalidToken(token: TokenRow): Promise<void> {
-  await supabase
+async function deactivateInvalidToken(token: TokenRow, driverId: string): Promise<boolean> {
+  const { data, error } = await supabase
     .from("driver_device_tokens")
     .update({
       is_active: false,
@@ -1207,7 +1097,12 @@ async function deactivateInvalidToken(token: TokenRow): Promise<void> {
       last_seen_at: new Date().toISOString(),
     })
     .eq("id", token.id)
-    .eq("is_active", true);
+    .eq("driver_id", driverId).eq("token", token.token)
+    .eq("is_active", true).select("id").maybeSingle();
+  if (error) console.error("[send-fcm][driver] token cleanup failed", safeDiagnosticError(error));
+  const outcome = tokenInvalidationOutcome({ data, error });
+  console.info("[send-fcm][driver]", outcome);
+  return outcome.applied;
 }
 
 async function insertDeliveryLog(args: {
@@ -1238,15 +1133,15 @@ async function insertDeliveryLog(args: {
     queue_id: queueRow.id,
     driver_notification_id: queueRow.driver_notification_id,
     driver_id: queueRow.driver_id,
-    token: token?.token ?? null,
+    token: null,
     token_platform: token?.platform ?? null,
     token_manufacturer: token?.manufacturer ?? null,
     token_android_version: token?.android_version ?? null,
     attempt_number: queueRow.attempts,
     processor_id: WORKER_ID,
     delivery_status: status,
-    request_payload: requestPayload,
-    response_payload: responsePayload,
+    request_payload: redactNotificationDiagnostics(requestPayload),
+    response_payload: redactNotificationDiagnostics(responsePayload),
     error_message: errorMessage,
     latency_ms: latencyMs,
   });
@@ -1277,7 +1172,7 @@ async function markQueueRetry(
   queueRow: QueueRow,
   reason: string,
 ): Promise<void> {
-  const retryAt = computeNextRetryAt(queueRow.attempts + 1);
+  const retryAt = computeNextRetryAt(queueRow.attempts + 1, reason);
   await supabase
     .from("queue_driver_fcm")
     .update({
@@ -1334,7 +1229,7 @@ async function markQueueDead(
     queue_id: queueRow.id,
     driver_notification_id: queueRow.driver_notification_id,
     driver_id: queueRow.driver_id,
-    payload: queueRow.payload ?? {},
+    payload: redactNotificationDiagnostics(queueRow.payload ?? {}),
     reason,
     attempt_count: queueRow.attempts,
   });
@@ -1440,12 +1335,11 @@ async function processQueueRow(args: {
     }
 
     failed += 1;
-    lastReason = result.errorMessage ?? "fcm_delivery_failed";
+    lastReason = preferredFcmFailure(lastReason, result.errorMessage ?? "fcm_delivery_failed");
     anyRetryableFailure = anyRetryableFailure || result.retryable;
     if (result.invalidToken) {
       invalidTokens += 1;
-      await deactivateInvalidToken(token);
-      removedTokens += 1;
+      if (await deactivateInvalidToken(token, queueRow.driver_id)) removedTokens += 1;
     }
 
     await insertDeliveryLog({
@@ -1486,7 +1380,7 @@ async function processQueueRow(args: {
     };
   }
 
-  if (anyRetryableFailure || failed > 0) {
+  if (anyRetryableFailure) {
     await markQueueRetry(queueRow, reason);
     return {
       queueId: queueRow.id,
@@ -1584,35 +1478,29 @@ async function insertCustomerDeliveryLogs(
     .insert(logs);
   if (error) {
     console.error("[send-fcm][customer] delivery logs insert failed", {
-      error: error.message,
+      error: safeDiagnosticError(error),
       count: logs.length,
     });
   }
 }
 
 async function deactivateInvalidCustomerTokens(
-  tokenIds: string[],
+  tokens: CustomerTokenRow[],
+  userId: string,
   reason: string,
 ): Promise<void> {
-  const uniqueIds = uniqueNonEmpty(tokenIds);
-  if (uniqueIds.length === 0) {
-    return;
-  }
-  const nowIso = new Date().toISOString();
-  const { error } = await supabase
-    .from("customer_device_tokens")
-    .update({
-      is_active: false,
-      last_error: reason,
-      last_seen_at: nowIso,
-      updated_at: nowIso,
-    })
-    .in("id", uniqueIds)
-    .eq("is_active", true);
-  if (error) {
-    console.error("[send-fcm][customer] invalid token deactivation failed", {
-      error: error.message,
-      count: uniqueIds.length,
+  // Compare the value that failed as well as its owner: a concurrent token
+  // refresh must not be disabled by an older in-flight FCM response.
+  for (const token of tokens) {
+    const nowIso = new Date().toISOString();
+    const { data, error } = await supabase.from("customer_device_tokens").update({
+      is_active: false, last_error: reason,
+      last_seen_at: nowIso, updated_at: nowIso,
+    }).eq("id", token.id).eq("user_id", userId)
+      .eq("fcm_token", token.fcm_token).eq("is_active", true).select("id");
+    console.info("[send-fcm][customer]", tokenInvalidationOutcome({ data, error }));
+    if (error) console.error("[send-fcm][customer] token cleanup failed", {
+      error: safeDiagnosticError(error), token_id: token.id,
     });
   }
 }
@@ -1626,6 +1514,7 @@ function computeCustomerRetryDelaySeconds(attempts: number): number {
 
 async function markCustomerQueueSent(args: {
   queueId: number;
+  customerUserId: string;
   notificationId: string;
   attempts: number;
   nowIso: string;
@@ -1634,6 +1523,7 @@ async function markCustomerQueueSent(args: {
 }): Promise<void> {
   const {
     queueId,
+    customerUserId,
     notificationId,
     attempts,
     nowIso,
@@ -1656,6 +1546,7 @@ async function markCustomerQueueSent(args: {
       updated_at: nowIso,
     })
     .eq("id", queueId)
+    .eq("customer_user_id", customerUserId)
     .eq("status", "processing")
     .eq("worker_id", WORKER_ID);
 
@@ -1669,7 +1560,8 @@ async function markCustomerQueueSent(args: {
       last_error: lastError,
       updated_at: nowIso,
     })
-    .eq("id", notificationId);
+    .eq("id", notificationId)
+    .eq("customer_user_id", customerUserId);
 
   if (queueError) {
     throw new Error(`customer_queue_mark_sent_failed:${queueError.message}`);
@@ -1683,6 +1575,7 @@ async function markCustomerQueueSent(args: {
 
 async function markCustomerQueueFailed(args: {
   queueId: number;
+  customerUserId: string;
   notificationId: string;
   attempts: number;
   maxAttempts: number;
@@ -1693,6 +1586,7 @@ async function markCustomerQueueFailed(args: {
 }): Promise<"retry" | "failed"> {
   const {
     queueId,
+    customerUserId,
     notificationId,
     attempts,
     maxAttempts,
@@ -1704,7 +1598,7 @@ async function markCustomerQueueFailed(args: {
   const shouldRetry = retryable && attempts < maxAttempts;
   const nextStatus: "retry" | "failed" = shouldRetry ? "retry" : "failed";
   const retryDelaySeconds = shouldRetry
-    ? computeCustomerRetryDelaySeconds(attempts)
+    ? Math.max(computeCustomerRetryDelaySeconds(attempts), providerRetryDelaySeconds(errorMessage))
     : 0;
   const nextRetryAtIso = shouldRetry
     ? new Date(Date.parse(nowIso) + retryDelaySeconds * 1000).toISOString()
@@ -1725,6 +1619,7 @@ async function markCustomerQueueFailed(args: {
       updated_at: nowIso,
     })
     .eq("id", queueId)
+    .eq("customer_user_id", customerUserId)
     .eq("status", "processing")
     .eq("worker_id", WORKER_ID);
 
@@ -1738,7 +1633,8 @@ async function markCustomerQueueFailed(args: {
       last_error: errorMessage,
       updated_at: nowIso,
     })
-    .eq("id", notificationId);
+    .eq("id", notificationId)
+    .eq("customer_user_id", customerUserId);
 
   if (queueError) {
     throw new Error(`customer_queue_mark_failed_failed:${queueError.message}`);
@@ -1836,14 +1732,18 @@ async function processCustomerQueueRow(args: {
   fcmUrl: string;
   accessToken: string;
 }): Promise<CustomerQueueOutcome> {
-  const { queueRow, notification, tokens } = args;
+  const { queueRow, notification } = args;
+  const tokens = uniqueRegistrationTokens(args.tokens.filter((token) =>
+    token.user_id === queueRow.customer_user_id), (token) => token.fcm_token);
   const attempts = queueRow.attempt_count + 1;
   const nowIso = new Date().toISOString();
 
-  if (!notification) {
+  if (!notification || notification.id !== queueRow.notification_id ||
+    notification.customer_user_id !== queueRow.customer_user_id) {
     const errorMessage = "customer_notification_not_found";
     await markCustomerQueueFailed({
       queueId: queueRow.id,
+      customerUserId: queueRow.customer_user_id,
       notificationId: queueRow.notification_id,
       attempts,
       maxAttempts: queueRow.max_attempts,
@@ -1883,6 +1783,7 @@ async function processCustomerQueueRow(args: {
     const errorMessage = "no_active_customer_tokens";
     await markCustomerQueueFailed({
       queueId: queueRow.id,
+      customerUserId: queueRow.customer_user_id,
       notificationId: notification.id,
       attempts,
       maxAttempts: queueRow.max_attempts,
@@ -1942,7 +1843,8 @@ async function processCustomerQueueRow(args: {
 
   if (invalidAttempts.length > 0) {
     await deactivateInvalidCustomerTokens(
-      invalidAttempts.map((attempt) => attempt.tokenId),
+      tokens.filter((token) => invalidAttempts.some((attempt) => attempt.tokenId === token.id)),
+      queueRow.customer_user_id,
       invalidAttempts[0]?.errorMessage ?? "invalid_token",
     );
   }
@@ -1951,6 +1853,7 @@ async function processCustomerQueueRow(args: {
     const partialError = failedAttempts.length > 0 ? "partial_failed" : null;
     await markCustomerQueueSent({
       queueId: queueRow.id,
+      customerUserId: queueRow.customer_user_id,
       notificationId: notification.id,
       attempts,
       nowIso,
@@ -1974,10 +1877,10 @@ async function processCustomerQueueRow(args: {
     };
   }
 
-  const errorMessage = failedAttempts[0]?.errorMessage ??
-    "customer_fcm_delivery_failed";
+  const errorMessage = failedAttempts.reduce<string | null>((reason, attempt) => preferredFcmFailure(reason, attempt.errorMessage), null) ?? "customer_fcm_delivery_failed";
   const failedStatus = await markCustomerQueueFailed({
     queueId: queueRow.id,
+    customerUserId: queueRow.customer_user_id,
     notificationId: notification.id,
     attempts,
     maxAttempts: queueRow.max_attempts,
@@ -2099,12 +2002,8 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const body = (await req.json().catch(() => ({}))) as SendFcmRequest;
-    const target = sanitizeText(body.target ?? "driver").toLowerCase();
-    const managerId = managerQueueId(body.process_single_queue_id);
-    const internalManagerDispatch = target === "manager" && managerId !== null && hasAnonJwt(extractBearerToken(req.headers.get("authorization")));
     const authorization = authorizeRequest(req);
-    if (!authorization.ok && !internalManagerDispatch) {
+    if (!authorization.ok) {
       console.error("[send-fcm] unauthorized", {
         reason: authorization.reason ?? "unauthorized",
         has_authorization: req.headers.has("authorization"),
@@ -2116,6 +2015,10 @@ Deno.serve(async (req: Request) => {
         status: 401,
       });
     }
+
+    const body = (await req.json().catch(() => ({}))) as SendFcmRequest;
+    const target = sanitizeText(body.target ?? "driver").toLowerCase();
+    const managerId = managerQueueId(body.process_single_queue_id);
 
     if (target !== "customer" && target !== "driver" && target !== "manager" && target !== "cashier" && target !== "admin") {
       return Response.json({ success: false, error: "unsupported_target" }, {
@@ -2217,8 +2120,8 @@ Deno.serve(async (req: Request) => {
       queue_ids: outcomes.map((o) => o.queueId),
     });
   } catch (error) {
-    console.error("[send-fcm] fatal", error);
-    return Response.json({ success: false, error: String(error) }, {
+    console.error("[send-fcm] fatal", safeDiagnosticError(error));
+    return Response.json({ success: false, error: safeDiagnosticError(error) }, {
       status: 500,
     });
   }

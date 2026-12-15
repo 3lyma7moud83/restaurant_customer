@@ -15,5 +15,8 @@ if (_availableRenderers.includes("canvaskit")) {
 }
 
 _flutter.loader.load({
-  config: _preferredRenderer ? { renderer: _preferredRenderer } : {},
+  config: {
+    canvasKitBaseUrl: "canvaskit/",
+    ...(_preferredRenderer ? { renderer: _preferredRenderer } : {}),
+  },
 });

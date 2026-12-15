@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/ui/app_motion.dart';
+import '../core/ui/app_loading.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
 import '../cart/cart_page.dart';
@@ -19,17 +20,23 @@ import '../core/ui/responsive.dart';
 import '../services/categories_service.dart';
 import '../services/items_service.dart';
 import '../widgets/restaurant_card_components.dart';
+import '../features/discovery/favorite_button.dart';
+import '../core/cache/local_reference_cache.dart';
 
 class RestaurantMenuPage extends StatefulWidget {
   final String managerId;
   final String restaurantId;
   final String restaurantName;
+  final String? initialCategoryId;
+  final String? initialItemId;
 
   const RestaurantMenuPage({
     super.key,
     required this.managerId,
     required this.restaurantId,
     required this.restaurantName,
+    this.initialCategoryId,
+    this.initialItemId,
   });
 
   @override
@@ -42,6 +49,9 @@ class _RestaurantMenuPageState extends State<RestaurantMenuPage> {
 
   String? selectedCategoryId;
   bool loading = true;
+  bool _itemsLoading = false;
+  String? _loadedCategoryId;
+  String? _menuError;
   int _itemsRequestId = 0;
   final Set<String> _enteredItemIds = <String>{};
 
@@ -86,6 +96,12 @@ class _RestaurantMenuPageState extends State<RestaurantMenuPage> {
   }
 
   Future<void> _loadCategories({bool forceRefresh = false}) async {
+    if (mounted) {
+      setState(() {
+        loading = true;
+        _menuError = null;
+      });
+    }
     try {
       final fetchedCategories = await CategoriesService.getByRestaurantCached(
         restaurantId: widget.restaurantId,
@@ -98,11 +114,15 @@ class _RestaurantMenuPageState extends State<RestaurantMenuPage> {
 
       categories = fetchedCategories;
       if (categories.isNotEmpty) {
-        selectedCategoryId ??= categories.first['id']?.toString();
+        selectedCategoryId ??=
+            categories.any((c) => c['id'] == widget.initialCategoryId)
+                ? widget.initialCategoryId
+                : categories.first['id']?.toString();
         await _loadItems(forceRefresh: forceRefresh);
       }
     } catch (_) {
       if (mounted) {
+        setState(() => _menuError = AppLoadError.messageFor(context));
         _showError();
       }
     } finally {
@@ -131,31 +151,59 @@ class _RestaurantMenuPageState extends State<RestaurantMenuPage> {
     }
 
     final requestId = ++_itemsRequestId;
+    final categoryId = selectedCategoryId!;
+    setState(() {
+      _itemsLoading = true;
+      _menuError = null;
+    });
     try {
       final result = await ItemsService.fetchByCategory(
         restaurantId: widget.restaurantId,
         categoryId: selectedCategoryId!,
         forceRefresh: forceRefresh,
       );
+      final initialItemId = widget.initialItemId;
+      var displayed = result;
+      if (initialItemId != null &&
+          categoryId == widget.initialCategoryId &&
+          !result.any((r) => r['id'] == initialItemId)) {
+        final item = await ItemsService.fetchDisplayItem(
+            itemId: initialItemId,
+            restaurantId: widget.restaurantId,
+            categoryId: categoryId,
+            forceRefresh: forceRefresh);
+        if (item != null) displayed = [item, ...result];
+      } else if (initialItemId != null &&
+          result.any((r) => r['id'] == initialItemId)) {
+        displayed = [
+          ...result.where((r) => r['id'] == initialItemId),
+          ...result.where((r) => r['id'] != initialItemId)
+        ];
+      }
 
       if (!mounted || requestId != _itemsRequestId) {
         return;
       }
 
-      if (_sameItemsSnapshot(result)) {
+      if (_sameItemsSnapshot(displayed) && _loadedCategoryId == categoryId) {
         return;
       }
 
-      setState(() => items = result);
+      setState(() {
+        items = displayed;
+        _loadedCategoryId = categoryId;
+      });
     } catch (_) {
       if (!mounted || requestId != _itemsRequestId) {
         return;
       }
 
-      if (items.isNotEmpty) {
-        setState(() => items = const []);
-      }
+      setState(() => _menuError = AppLoadError.messageFor(context));
       _showError();
+    } finally {
+      if (mounted && requestId == _itemsRequestId) {
+        setState(() => _itemsLoading = false);
+      }
     }
   }
 
@@ -418,6 +466,7 @@ class _RestaurantMenuPageState extends State<RestaurantMenuPage> {
       appBar: AppBar(
         title: Text(widget.restaurantName),
         actions: [
+          FavoriteButton(kind: 'restaurant', targetId: widget.restaurantId),
           _MenuCartAction(
             cartCount: cart.totalCount,
             onPressed: () => _openCart(cart),
@@ -426,191 +475,242 @@ class _RestaurantMenuPageState extends State<RestaurantMenuPage> {
         ],
       ),
       body: AppConstrainedContent(
-        child: loading
-            ? _MenuLoadingSkeleton(
+        child: loading && categories.isEmpty
+            ? AppShimmer(
+                child: _MenuLoadingSkeleton(
                 crossAxisResolver: _getCrossAxisCount,
                 aspectRatioResolver: _itemAspectRatioFor,
-              )
-            : Column(
-                children: [
-                  if (cart.isLocked)
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 12),
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color:
-                            Theme.of(context).colorScheme.surfaceContainerHigh,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(
-                          color: Theme.of(context).colorScheme.outlineVariant,
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          TextButton(
-                            onPressed: () => _openCart(cart),
-                            child: Text(context.tr('common.open_cart')),
+              ))
+            : _menuError != null && categories.isEmpty
+                ? Center(
+                    child: AppLoadError(
+                        message: _menuError!,
+                        onRetry: () => _loadCategories(forceRefresh: true)))
+                : Column(
+                    children: [
+                      if (_menuError != null &&
+                          _loadedCategoryId == selectedCategoryId)
+                        AppLoadError(
+                            message: _menuError!,
+                            onRetry: () => _loadItems(forceRefresh: true)),
+                      if (items.any((row) =>
+                          row[LocalReferenceCache.displayOnlyKey] == true))
+                        AppLoadError(
+                            message:
+                                'تُعرض نسخة محفوظة من القائمة. حدّثها للتحقق من الأسعار قبل الإضافة للسلة.',
+                            onRetry: () => _loadItems(forceRefresh: true)),
+                      if (cart.isLocked)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 12),
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .surfaceContainerHigh,
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color:
+                                  Theme.of(context).colorScheme.outlineVariant,
+                            ),
                           ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              context.tr('menu.locked_cart_message'),
-                              textAlign: Directionality.of(context) ==
-                                      TextDirection.rtl
-                                  ? TextAlign.right
-                                  : TextAlign.left,
-                              style: TextStyle(
-                                color: Theme.of(context).colorScheme.onSurface,
-                                fontWeight: FontWeight.w700,
-                                height: 1.35,
+                          child: Row(
+                            children: [
+                              TextButton(
+                                onPressed: () => _openCart(cart),
+                                child: Text(context.tr('common.open_cart')),
                               ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  if (categories.isNotEmpty)
-                    SizedBox(
-                      height: 34,
-                      child: ListView.separated(
-                        physics: AppTheme.bouncingScrollPhysics,
-                        scrollDirection: Axis.horizontal,
-                        padding: EdgeInsets.zero,
-                        itemCount: categories.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 5),
-                        itemBuilder: (_, index) {
-                          final category = categories[index];
-                          final categoryId = category['id']?.toString();
-                          final selected = categoryId == selectedCategoryId;
-                          final categoryName =
-                              (category['name'] ?? '').toString().trim();
-
-                          return Padding(
-                            padding: EdgeInsetsDirectional.only(
-                              start: index == 0 ? 1 : 0,
-                              end: index == categories.length - 1 ? 1 : 0,
-                            ),
-                            child: _MenuCategoryCard(
-                              label:
-                                  categoryName.isEmpty ? '...' : categoryName,
-                              selected: selected,
-                              onTap: () {
-                                if (categoryId == null ||
-                                    categoryId == selectedCategoryId) {
-                                  return;
-                                }
-
-                                setState(() {
-                                  selectedCategoryId = categoryId;
-                                });
-                                unawaited(_loadItems());
-                              },
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  const SizedBox(height: 8),
-                  Expanded(
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final crossAxisCount =
-                            _getCrossAxisCount(constraints.maxWidth);
-
-                        if (selectedCategoryId == null) {
-                          return Center(
-                            child: Text(
-                              context.tr('menu.select_category_first'),
-                              style: TextStyle(
-                                color: AppTheme.colorsOf(context).textSecondary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          );
-                        }
-
-                        if (items.isEmpty) {
-                          return Center(
-                            child: Text(
-                              context.tr('menu.no_items_here'),
-                              style: TextStyle(
-                                color: AppTheme.colorsOf(context).textSecondary,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          );
-                        }
-
-                        return GridView.builder(
-                          physics: AppTheme.bouncingScrollPhysics,
-                          scrollCacheExtent: ScrollCacheExtent.pixels(
-                            constraints.maxHeight + 240,
-                          ),
-                          padding: const EdgeInsets.only(bottom: 4),
-                          gridDelegate:
-                              SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: crossAxisCount,
-                            crossAxisSpacing: 8,
-                            mainAxisSpacing: 8,
-                            childAspectRatio:
-                                _itemAspectRatioFor(crossAxisCount),
-                          ),
-                          itemCount: items.length,
-                          itemBuilder: (_, index) {
-                            final item = items[index];
-                            final itemId = (item['id'] ?? '').toString();
-                            final itemName = _sanitizeItemName(
-                                (item['name'] ?? '').toString());
-                            final imageUrl = _sanitizeImageUrl(
-                              (item['image_url'] ?? '').toString(),
-                            );
-                            final price = _priceOf(item['price']);
-                            final variants = _variantsOf(item, price);
-                            debugPrint(
-                              '[RestaurantMenuPage.itemBuilder] item_id=$itemId '
-                              'item_name=$itemName variants_length=${variants.length} '
-                              'variant_names=[${_variantNamesForLog(variants)}]',
-                            );
-                            final initialVariant =
-                                variants.isEmpty ? null : variants.first;
-
-                            return AppEntryTransition(
-                              key: ValueKey('menu-item-entry-$itemId'),
-                              animate: _enteredItemIds.add(itemId),
-                              index: index,
-                              child: RepaintBoundary(
-                                child: ItemCard(
-                                  key: ValueKey('menu-item-card-$itemId'),
-                                  itemId: itemId,
-                                  name: itemName,
-                                  basePrice: price,
-                                  imageUrl: imageUrl,
-                                  variants: variants,
-                                  initialSelectedVariant: initialVariant,
-                                  onAdd: (selectedVariant) {
-                                    final selectedPrice =
-                                        selectedVariant?.price ?? price;
-                                    unawaited(
-                                      _handleAddItem(
-                                        cart: cart,
-                                        itemId: itemId,
-                                        itemName: itemName,
-                                        price: selectedPrice,
-                                        imageUrl: imageUrl,
-                                        variant: selectedVariant,
-                                      ),
-                                    );
-                                  },
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  context.tr('menu.locked_cart_message'),
+                                  textAlign: Directionality.of(context) ==
+                                          TextDirection.rtl
+                                      ? TextAlign.right
+                                      : TextAlign.left,
+                                  style: TextStyle(
+                                    color:
+                                        Theme.of(context).colorScheme.onSurface,
+                                    fontWeight: FontWeight.w700,
+                                    height: 1.35,
+                                  ),
                                 ),
                               ),
+                            ],
+                          ),
+                        ),
+                      if (categories.isNotEmpty)
+                        SizedBox(
+                          height: 34,
+                          child: ListView.separated(
+                            physics: AppTheme.bouncingScrollPhysics,
+                            scrollDirection: Axis.horizontal,
+                            padding: EdgeInsets.zero,
+                            itemCount: categories.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(width: 5),
+                            itemBuilder: (_, index) {
+                              final category = categories[index];
+                              final categoryId = category['id']?.toString();
+                              final selected = categoryId == selectedCategoryId;
+                              final categoryName =
+                                  (category['name'] ?? '').toString().trim();
+
+                              return Padding(
+                                padding: EdgeInsetsDirectional.only(
+                                  start: index == 0 ? 1 : 0,
+                                  end: index == categories.length - 1 ? 1 : 0,
+                                ),
+                                child: _MenuCategoryCard(
+                                  label: categoryName.isEmpty
+                                      ? '...'
+                                      : categoryName,
+                                  selected: selected,
+                                  onTap: () {
+                                    if (categoryId == null ||
+                                        categoryId == selectedCategoryId) {
+                                      return;
+                                    }
+
+                                    setState(() {
+                                      selectedCategoryId = categoryId;
+                                    });
+                                    unawaited(_loadItems());
+                                  },
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      const SizedBox(height: 8),
+                      Expanded(
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final crossAxisCount =
+                                _getCrossAxisCount(constraints.maxWidth);
+
+                            if (selectedCategoryId == null) {
+                              return Center(
+                                child: Text(
+                                  context.tr(categories.isEmpty
+                                      ? 'menu.no_items_here'
+                                      : 'menu.select_category_first'),
+                                  style: TextStyle(
+                                    color: AppTheme.colorsOf(context)
+                                        .textSecondary,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              );
+                            }
+
+                            if (_itemsLoading &&
+                                _loadedCategoryId != selectedCategoryId) {
+                              return AppShimmer(
+                                  child: _MenuLoadingSkeleton(
+                                      showCategories: false,
+                                      crossAxisResolver: _getCrossAxisCount,
+                                      aspectRatioResolver:
+                                          _itemAspectRatioFor));
+                            }
+                            if (_menuError != null &&
+                                _loadedCategoryId != selectedCategoryId) {
+                              return Center(
+                                  child: AppLoadError(
+                                      message: _menuError!,
+                                      onRetry: () =>
+                                          _loadItems(forceRefresh: true)));
+                            }
+                            if (items.isEmpty) {
+                              return Center(
+                                child: Text(
+                                  context.tr('menu.no_items_here'),
+                                  style: TextStyle(
+                                    color: AppTheme.colorsOf(context)
+                                        .textSecondary,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              );
+                            }
+
+                            return GridView.builder(
+                              physics: AppTheme.bouncingScrollPhysics,
+                              scrollCacheExtent: ScrollCacheExtent.pixels(
+                                constraints.maxHeight + 240,
+                              ),
+                              padding: const EdgeInsets.only(bottom: 4),
+                              gridDelegate:
+                                  SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: crossAxisCount,
+                                crossAxisSpacing: 8,
+                                mainAxisSpacing: 8,
+                                childAspectRatio:
+                                    _itemAspectRatioFor(crossAxisCount),
+                              ),
+                              itemCount: items.length,
+                              itemBuilder: (_, index) {
+                                final item = items[index];
+                                final itemId = (item['id'] ?? '').toString();
+                                final itemName = _sanitizeItemName(
+                                    (item['name'] ?? '').toString());
+                                final imageUrl = _sanitizeImageUrl(
+                                  (item['image_url'] ?? '').toString(),
+                                );
+                                final price = _priceOf(item['price']);
+                                final variants = _variantsOf(item, price);
+                                debugPrint(
+                                  '[RestaurantMenuPage.itemBuilder] item_id=$itemId '
+                                  'item_name=$itemName variants_length=${variants.length} '
+                                  'variant_names=[${_variantNamesForLog(variants)}]',
+                                );
+                                final initialVariant =
+                                    variants.isEmpty ? null : variants.first;
+
+                                return AppEntryTransition(
+                                  key: ValueKey('menu-item-entry-$itemId'),
+                                  animate: _enteredItemIds.add(itemId),
+                                  index: index,
+                                  child: RepaintBoundary(
+                                    child: ItemCard(
+                                      key: ValueKey('menu-item-card-$itemId'),
+                                      itemId: itemId,
+                                      name: itemName,
+                                      basePrice: price,
+                                      imageUrl: imageUrl,
+                                      variants: variants,
+                                      initialSelectedVariant: initialVariant,
+                                      onAdd: (selectedVariant) {
+                                        if (item[LocalReferenceCache
+                                                .displayOnlyKey] ==
+                                            true) {
+                                          AppSnackBar.show(context,
+                                              message:
+                                                  'حدّث القائمة للتحقق من السعر الحالي قبل الإضافة للسلة.');
+                                          return;
+                                        }
+                                        final selectedPrice =
+                                            selectedVariant?.price ?? price;
+                                        unawaited(
+                                          _handleAddItem(
+                                            cart: cart,
+                                            itemId: itemId,
+                                            itemName: itemName,
+                                            price: selectedPrice,
+                                            imageUrl: imageUrl,
+                                            variant: selectedVariant,
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  ),
+                                );
+                              },
                             );
                           },
-                        );
-                      },
-                    ),
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
       ),
     );
   }
@@ -1031,6 +1131,11 @@ class _ItemCardState extends State<ItemCard> {
                                 ),
                         ),
                       ),
+                      PositionedDirectional(
+                          bottom: 2,
+                          end: 2,
+                          child: FavoriteButton(
+                              kind: 'item', targetId: widget.itemId)),
                       if (quantity > 0)
                         Positioned(
                           top: compact ? 4 : 6,
@@ -1399,10 +1504,12 @@ class _MenuLoadingSkeleton extends StatelessWidget {
   const _MenuLoadingSkeleton({
     required this.crossAxisResolver,
     required this.aspectRatioResolver,
+    this.showCategories = true,
   });
 
   final int Function(double width) crossAxisResolver;
   final double Function(int crossAxisCount) aspectRatioResolver;
+  final bool showCategories;
 
   @override
   Widget build(BuildContext context) {
@@ -1411,17 +1518,32 @@ class _MenuLoadingSkeleton extends StatelessWidget {
         final width = constraints.maxWidth;
         final crossAxisCount = crossAxisResolver(width);
 
-        return GridView.builder(
-          physics: const NeverScrollableScrollPhysics(),
-          itemCount: crossAxisCount * 2,
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: crossAxisCount,
-            childAspectRatio: aspectRatioResolver(crossAxisCount),
-            crossAxisSpacing: 12,
-            mainAxisSpacing: 12,
-          ),
-          itemBuilder: (_, __) => const _MenuItemSkeletonCard(),
-        );
+        return Column(children: [
+          if (showCategories) ...[
+            const SizedBox(
+                height: 34,
+                child: Row(children: [
+                  AppSkeletonBlock(width: 88, height: 28, radius: 14),
+                  SizedBox(width: 6),
+                  AppSkeletonBlock(width: 88, height: 28, radius: 14),
+                  SizedBox(width: 6),
+                  AppSkeletonBlock(width: 88, height: 28, radius: 14),
+                ])),
+            const SizedBox(height: 8),
+          ],
+          Expanded(
+              child: GridView.builder(
+            physics: const NeverScrollableScrollPhysics(),
+            itemCount: crossAxisCount * 2,
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: crossAxisCount,
+              childAspectRatio: aspectRatioResolver(crossAxisCount),
+              crossAxisSpacing: 8,
+              mainAxisSpacing: 8,
+            ),
+            itemBuilder: (_, __) => const _MenuItemSkeletonCard(),
+          )),
+        ]);
       },
     );
   }
@@ -1446,7 +1568,7 @@ class _MenuItemSkeletonCard extends StatelessWidget {
       ),
       child: Column(
         children: [
-          Expanded(child: _MenuItemImagePlaceholder()),
+          Expanded(child: AppSkeletonBlock(radius: 14)),
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 6, 8, 7),
             child: Column(
@@ -1491,12 +1613,7 @@ class _MenuItemImagePlaceholder extends StatelessWidget {
           ],
         ),
       ),
-      child: Center(
-        child: CircularProgressIndicator(
-          strokeWidth: 2.4,
-          color: Theme.of(context).colorScheme.primary,
-        ),
-      ),
+      child: const AppImageSkeleton(),
     );
   }
 }

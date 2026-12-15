@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:complaint-trigger": "node complaint_trigger_isolated.mjs",
+    "test:customer-features": "node customer_features_isolated.mjs"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.5.13"
+  }
+}

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../core/ui/app_loading.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/realtime/realtime_channel_controller.dart';
@@ -58,6 +59,8 @@ class _OrderChatPageState extends State<OrderChatPage> {
   late final RealtimeChannelController _chatChannelController;
   List<Map<String, dynamic>> messages = [];
   bool _loadingOlderMessages = false;
+  bool _loadingMessages = true;
+  String? _loadError;
   bool _hasOlderMessages = true;
   int _loadedMessagePages = 0;
 
@@ -94,6 +97,12 @@ class _OrderChatPageState extends State<OrderChatPage> {
     }
     if (loadOlder) {
       _loadingOlderMessages = true;
+    }
+    if (!loadOlder && messages.isEmpty) {
+      setState(() {
+        _loadingMessages = true;
+        _loadError = null;
+      });
     }
     try {
       final page = loadOlder ? _loadedMessagePages : 0;
@@ -134,10 +143,12 @@ class _OrderChatPageState extends State<OrderChatPage> {
         stack: stack,
       );
       if (mounted) {
+        _loadError = AppLoadError.messageFor(context);
         _toast(ErrorLogger.userMessage);
       }
     } finally {
       _loadingOlderMessages = false;
+      if (mounted) setState(() => _loadingMessages = false);
     }
   }
 
@@ -229,38 +240,56 @@ class _OrderChatPageState extends State<OrderChatPage> {
       body: Column(
         children: [
           Expanded(
-            child: ListView.builder(
-              controller: _scrollController,
-              itemCount: messages.length,
-              itemBuilder: (_, i) {
-                final msg = messages[i];
+            child: _loadingMessages && messages.isEmpty
+                ? const AppPageSkeleton(layout: AppSkeletonLayout.chat)
+                : _loadError != null && messages.isEmpty
+                    ? Center(
+                        child:
+                            AppLoadError(message: _loadError!, onRetry: _load))
+                    : messages.isEmpty
+                        ? const Center(child: Text('لا توجد رسائل بعد'))
+                        : ListView.builder(
+                            controller: _scrollController,
+                            itemCount: messages.length,
+                            itemBuilder: (_, i) {
+                              final msg = messages[i];
 
-                final userId = _supabase.auth.currentUser?.id;
-                final mine = userId != null && msg['sender_id'] == userId;
+                              final userId = _supabase.auth.currentUser?.id;
+                              final mine =
+                                  userId != null && msg['sender_id'] == userId;
 
-                return Align(
-                  alignment:
-                      mine ? Alignment.centerRight : Alignment.centerLeft,
-                  child: Container(
-                    margin: const EdgeInsets.all(6),
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: mine
-                          ? Theme.of(context).colorScheme.primaryContainer
-                          : Theme.of(context).colorScheme.surfaceContainerHigh,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      (msg['message'] ?? '').toString(),
-                      style: TextStyle(
-                          color: mine
-                              ? Theme.of(context).colorScheme.onPrimaryContainer
-                              : Theme.of(context).colorScheme.onSurface),
-                    ),
-                  ),
-                );
-              },
-            ),
+                              return Align(
+                                alignment: mine
+                                    ? Alignment.centerRight
+                                    : Alignment.centerLeft,
+                                child: Container(
+                                  margin: const EdgeInsets.all(6),
+                                  padding: const EdgeInsets.all(10),
+                                  decoration: BoxDecoration(
+                                    color: mine
+                                        ? Theme.of(context)
+                                            .colorScheme
+                                            .primaryContainer
+                                        : Theme.of(context)
+                                            .colorScheme
+                                            .surfaceContainerHigh,
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Text(
+                                    (msg['message'] ?? '').toString(),
+                                    style: TextStyle(
+                                        color: mine
+                                            ? Theme.of(context)
+                                                .colorScheme
+                                                .onPrimaryContainer
+                                            : Theme.of(context)
+                                                .colorScheme
+                                                .onSurface),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
           ),
           SafeArea(
             top: false,

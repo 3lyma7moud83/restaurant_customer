@@ -29,6 +29,8 @@ class SessionManager {
   static final GlobalKey<NavigatorState> navigatorKey =
       GlobalKey<NavigatorState>();
 
+  VoidCallback? onLoginRequired;
+
   final SupabaseClient _client = Supabase.instance.client;
 
   StreamSubscription<AuthState>? _authSubscription;
@@ -168,6 +170,11 @@ class SessionManager {
   }
 
   Future<void> redirectToLogin() async {
+    final onLoginRequired = this.onLoginRequired;
+    if (onLoginRequired != null) {
+      onLoginRequired();
+      return;
+    }
     if (_redirectInFlight) return;
     _redirectInFlight = true;
 

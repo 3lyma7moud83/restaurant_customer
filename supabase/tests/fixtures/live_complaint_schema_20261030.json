@@ -1,0 +1,133 @@
+{
+  "policies": [
+    {
+      "cmd": "SELECT",
+      "qual": "is_admin_user()",
+      "roles": [
+        "authenticated"
+      ],
+      "tablename": "complaints",
+      "policyname": "complaints_select_admin",
+      "with_check": null
+    },
+    {
+      "cmd": "UPDATE",
+      "qual": "is_admin_user()",
+      "roles": [
+        "authenticated"
+      ],
+      "tablename": "complaints",
+      "policyname": "complaints_update_admin",
+      "with_check": "is_admin_user()"
+    },
+    {
+      "cmd": "INSERT",
+      "qual": null,
+      "roles": [
+        "authenticated"
+      ],
+      "tablename": "complaints",
+      "policyname": "rls_complaints_customer_insert",
+      "with_check": "(user_id = ( SELECT auth.uid() AS uid))"
+    },
+    {
+      "cmd": "SELECT",
+      "qual": "(user_id = ( SELECT auth.uid() AS uid))",
+      "roles": [
+        "authenticated"
+      ],
+      "tablename": "complaints",
+      "policyname": "rls_complaints_customer_select",
+      "with_check": null
+    },
+    {
+      "cmd": "DELETE",
+      "qual": "((( SELECT auth.uid() AS uid) = manager_id) AND (EXISTS ( SELECT 1\n   FROM profiles p\n  WHERE ((p.id = ( SELECT auth.uid() AS uid)) AND (p.role = 'manager'::text) AND COALESCE(p.is_active, true)))))",
+      "roles": [
+        "authenticated"
+      ],
+      "tablename": "manager_notifications",
+      "policyname": "manager_notifications_delete_self",
+      "with_check": null
+    },
+    {
+      "cmd": "SELECT",
+      "qual": "((( SELECT auth.uid() AS uid) = manager_id) AND (EXISTS ( SELECT 1\n   FROM profiles p\n  WHERE ((p.id = ( SELECT auth.uid() AS uid)) AND (p.role = 'manager'::text) AND COALESCE(p.is_active, true)))))",
+      "roles": [
+        "authenticated"
+      ],
+      "tablename": "manager_notifications",
+      "policyname": "manager_notifications_select_self",
+      "with_check": null
+    },
+    {
+      "cmd": "UPDATE",
+      "qual": "((( SELECT auth.uid() AS uid) = manager_id) AND (EXISTS ( SELECT 1\n   FROM profiles p\n  WHERE ((p.id = ( SELECT auth.uid() AS uid)) AND (p.role = 'manager'::text) AND COALESCE(p.is_active, true)))))",
+      "roles": [
+        "authenticated"
+      ],
+      "tablename": "manager_notifications",
+      "policyname": "manager_notifications_update_self",
+      "with_check": "((( SELECT auth.uid() AS uid) = manager_id) AND (EXISTS ( SELECT 1\n   FROM profiles p\n  WHERE ((p.id = ( SELECT auth.uid() AS uid)) AND (p.role = 'manager'::text) AND COALESCE(p.is_active, true)))))"
+    }
+  ],
+  "triggers": [
+    {
+      "tgname": "trg_restaurant_complaints_notify_manager",
+      "definition": "CREATE TRIGGER trg_restaurant_complaints_notify_manager AFTER INSERT ON public.restaurant_complaints FOR EACH ROW EXECUTE FUNCTION notify_manager_customer_complaint()",
+      "table_name": "restaurant_complaints"
+    },
+    {
+      "tgname": "trg_restaurant_complaints_notify_manager_update",
+      "definition": "CREATE TRIGGER trg_restaurant_complaints_notify_manager_update AFTER UPDATE OF status, title, message ON public.restaurant_complaints FOR EACH ROW EXECUTE FUNCTION notify_manager_customer_complaint()",
+      "table_name": "restaurant_complaints"
+    },
+    {
+      "tgname": "trg_complaints_manager_customer_complaint",
+      "definition": "CREATE TRIGGER trg_complaints_manager_customer_complaint AFTER INSERT ON public.complaints FOR EACH ROW EXECUTE FUNCTION notify_manager_customer_complaint()",
+      "table_name": "complaints"
+    }
+  ],
+  "functions": [
+    {
+      "acl": [
+        "postgres=X/postgres",
+        "service_role=X/postgres"
+      ],
+      "proname": "admin_notify_on_complaint_insert",
+      "signature": "admin_notify_on_complaint_insert()",
+      "definition": "CREATE OR REPLACE FUNCTION public.admin_notify_on_complaint_insert()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'public', 'extensions'\nAS $function$\ndeclare\n  row_data jsonb;\nbegin\n  row_data := to_jsonb(new);\n\n  perform public.notify_admins_on_event(\n    'شكوى جديدة',\n    coalesce(nullif(row_data->>'title', ''), 'تم تسجيل شكوى جديدة.'),\n    'complaint_created',\n    public.build_admin_notification_payload(\n      row_data->>'id',\n      TG_TABLE_NAME,\n      row_data->>'restaurant_id',\n      coalesce(row_data->>'severity', 'normal'),\n      coalesce(row_data->>'status', 'pending'),\n      jsonb_build_object('complaint_id', row_data->>'id')\n    )\n  );\n\n  return new;\nend;\n$function$\n"
+    },
+    {
+      "acl": [
+        "postgres=X/postgres",
+        "service_role=X/postgres"
+      ],
+      "proname": "create_manager_notification",
+      "signature": "create_manager_notification(uuid,text,text,text,jsonb)",
+      "definition": "CREATE OR REPLACE FUNCTION public.create_manager_notification(p_manager_id uuid, p_title text, p_body text, p_type text, p_data jsonb DEFAULT '{}'::jsonb)\n RETURNS uuid\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO ''\nAS $function$\ndeclare\n  v_id uuid;\nbegin\n  if p_manager_id is null then\n    raise exception 'p_manager_id is required' using errcode = '22023';\n  end if;\n  if not exists (\n    select 1 from public.managers m where m.user_id = p_manager_id\n  ) then\n    raise exception 'manager_not_found' using errcode = '23503';\n  end if;\n  insert into public.manager_notifications (manager_id, title, body, type, data)\n  values (\n    p_manager_id,\n    coalesce(nullif(btrim(p_title), ''), 'إشعار'),\n    coalesce(nullif(btrim(p_body), ''), 'لديك تحديث جديد'),\n    coalesce(nullif(btrim(p_type), ''), 'general'),\n    coalesce(p_data, '{}'::jsonb)\n  ) returning id into v_id;\n  return v_id;\nend;\n$function$\n"
+    },
+    {
+      "acl": [
+        "=X/postgres",
+        "postgres=X/postgres",
+        "anon=X/postgres",
+        "authenticated=X/postgres",
+        "service_role=X/postgres"
+      ],
+      "proname": "is_admin_user",
+      "signature": "is_admin_user()",
+      "definition": "CREATE OR REPLACE FUNCTION public.is_admin_user()\n RETURNS boolean\n LANGUAGE sql\n STABLE\n SET search_path TO 'public', 'extensions'\nAS $function$\n  select coalesce((auth.jwt() -> 'app_metadata' ->> 'role') = 'admin', false);\n$function$\n"
+    },
+    {
+      "acl": [
+        "postgres=X/postgres",
+        "service_role=X/postgres"
+      ],
+      "proname": "notify_manager_customer_complaint",
+      "signature": "notify_manager_customer_complaint()",
+      "definition": "CREATE OR REPLACE FUNCTION public.notify_manager_customer_complaint()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO ''\nAS $function$\ndeclare\n  v_manager record;\n  v_type text;\n  v_title text;\n  v_body text;\nbegin\n  if tg_op = 'UPDATE'\n     and new.status is not distinct from old.status\n     and new.title is not distinct from old.title\n     and new.message is not distinct from old.message then\n    return new;\n  end if;\n  v_type := case when tg_op = 'INSERT' then 'customer_complaint' else 'customer_complaint_updated' end;\n  v_title := case when tg_op = 'INSERT' then 'لديك شكوى جديدة' else 'تم تحديث شكوى' end;\n  v_body := case\n    when tg_op = 'INSERT' then coalesce(nullif(btrim(new.message), ''), 'تم إرسال شكوى جديدة.')\n    else 'تم تحديث حالة أو تفاصيل شكوى موجودة.'\n  end;\n  for v_manager in\n    select distinct m.user_id\n    from public.managers m\n    join public.profiles p on p.id = m.user_id\n    where m.restaurant_id = new.restaurant_id\n      and p.role = 'manager'\n      and coalesce(p.is_active, true)\n  loop\n    perform public.create_manager_notification(\n      v_manager.user_id, v_title, v_body, v_type,\n      jsonb_build_object(\n        'complaint_id', new.id,\n        'order_id', new.order_id,\n        'restaurant_id', new.restaurant_id,\n        'screen', 'complaints'\n      )\n    );\n  end loop;\n  return new;\nend;\n$function$\n"
+    }
+  ],
+  "captured_at": "2026-10-30"
+}

@@ -3,17 +3,16 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import '../core/ui/app_motion.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/localization/app_localizations.dart';
 import '../core/location/location_access_controller.dart';
-import '../core/realtime/realtime_channel_controller.dart';
 import '../core/services/error_logger.dart';
 import '../core/theme/app_theme.dart';
 import '../core/ui/app_snackbar.dart';
 import '../core/ui/input_focus_guard.dart';
 import '../core/ui/responsive.dart';
 import '../services/restaurant_feed_utils.dart';
+import '../services/customer_restaurant_realtime_service.dart';
 import '../services/restaurants_service.dart';
 import '../widgets/location_permission_state_view.dart';
 import '../widgets/restaurant_info_sheet.dart';
@@ -29,8 +28,6 @@ class RestaurantsPage extends StatefulWidget {
 
 class _RestaurantsPageState extends State<RestaurantsPage>
     with WidgetsBindingObserver {
-  final _supabase = Supabase.instance.client;
-  late final RealtimeChannelController _restaurantsChannelController;
   late final ValueNotifier<_RestaurantsUiState> _uiState =
       ValueNotifier<_RestaurantsUiState>(const _RestaurantsUiState.initial());
   late final ValueNotifier<_LocationUiState> _locationUiState =
@@ -50,22 +47,14 @@ class _RestaurantsPageState extends State<RestaurantsPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _restaurantsChannelController = RealtimeChannelController(
-      client: _supabase,
-      topicPrefix: 'restaurants-page-${identityHashCode(this)}',
-      onSubscribed: (didReconnect) async {
-        if (didReconnect) {
-          _scheduleRestaurantsRefresh();
-        }
-      },
-    );
     unawaited(
       _load(
         showLoader: true,
         requestIfNeeded: true,
       ),
     );
-    _listenToRestaurants();
+    CustomerRestaurantRealtimeService.instance
+        .addListener(_scheduleRestaurantsRefresh);
     _searchController.addListener(_handleSearchChanged);
   }
 
@@ -78,7 +67,8 @@ class _RestaurantsPageState extends State<RestaurantsPage>
     _uiState.dispose();
     _locationUiState.dispose();
     _restaurantsRefreshDebounce?.cancel();
-    unawaited(_restaurantsChannelController.dispose());
+    unawaited(CustomerRestaurantRealtimeService.instance
+        .removeListener(_scheduleRestaurantsRefresh));
     super.dispose();
   }
 
@@ -98,77 +88,6 @@ class _RestaurantsPageState extends State<RestaurantsPage>
         requestIfNeeded: false,
       ),
     );
-  }
-
-  void _listenToRestaurants() {
-    _restaurantsChannelController.subscribe((client, channelName) {
-      return client
-          .channel(channelName)
-          .onPostgresChanges(
-            event: PostgresChangeEvent.insert,
-            schema: 'public',
-            table: 'managers',
-            callback: _handleRestaurantInsert,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.update,
-            schema: 'public',
-            table: 'managers',
-            callback: _handleRestaurantUpdate,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.delete,
-            schema: 'public',
-            table: 'managers',
-            callback: _handleRestaurantDelete,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.insert,
-            schema: 'public',
-            table: 'restaurant_locations',
-            callback: _handleRestaurantLocationMutation,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.update,
-            schema: 'public',
-            table: 'restaurant_locations',
-            callback: _handleRestaurantLocationMutation,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.delete,
-            schema: 'public',
-            table: 'restaurant_locations',
-            callback: _handleRestaurantLocationMutation,
-          );
-    });
-  }
-
-  void _handleRestaurantInsert(PostgresChangePayload _) {
-    RestaurantsService.invalidateListCaches();
-    _scheduleRestaurantsRefresh();
-  }
-
-  void _handleRestaurantUpdate(PostgresChangePayload _) {
-    RestaurantsService.invalidateListCaches();
-    _scheduleRestaurantsRefresh();
-  }
-
-  void _handleRestaurantLocationMutation(PostgresChangePayload _) {
-    RestaurantsService.invalidateListCaches();
-    _scheduleRestaurantsRefresh();
-  }
-
-  void _handleRestaurantDelete(PostgresChangePayload payload) {
-    RestaurantsService.invalidateListCaches();
-    final restaurantId = RestaurantFeedUtils.realtimeRestaurantIdOf(
-      payload.oldRecord,
-    );
-    if (restaurantId.isEmpty) {
-      _scheduleRestaurantsRefresh();
-      return;
-    }
-    _removeRestaurantRealtime(restaurantId);
-    _scheduleRestaurantsRefresh();
   }
 
   void _scheduleRestaurantsRefresh() {
@@ -309,24 +228,6 @@ class _RestaurantsPageState extends State<RestaurantsPage>
         loading: isLoading,
         hasError: hasLoadError,
       ),
-    );
-  }
-
-  void _removeRestaurantRealtime(String restaurantId) {
-    final currentRestaurants = _state.restaurants;
-    final nextRestaurants = currentRestaurants
-        .where(
-            (item) => RestaurantsService.restaurantIdOf(item) != restaurantId)
-        .toList(growable: false);
-
-    if (nextRestaurants.length == currentRestaurants.length) {
-      return;
-    }
-
-    _applyRestaurantsSnapshot(
-      nextRestaurants,
-      isLoading: false,
-      hasLoadError: false,
     );
   }
 
@@ -531,9 +432,8 @@ class _RestaurantsPageState extends State<RestaurantsPage>
     }
 
     if (state.status == LocationAccessStatus.checking) {
-      return const Center(
-        child: CircularProgressIndicator(),
-      );
+      if (_state.restaurants.isNotEmpty) return null;
+      return const RestaurantFeedLoading();
     }
 
     switch (state.status) {

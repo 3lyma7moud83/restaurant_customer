@@ -49,7 +49,7 @@
   <link rel="apple-touch-icon" href="icons/Icon-192.png" />
   <link rel="icon" type="image/png" href="favicon.png" />
   <link rel="manifest" href="manifest.json" />
-  <link rel="preload" as="image" href="assets/assets/videos/splash_poster.jpg" />
+  <link rel="preload" as="image" href="assets/assets/videos/splash_poster.jpg" fetchpriority="high" />
 
   <title>Delivery Mat3mk | Online Restaurant Food Ordering & Delivery</title>
 
@@ -267,7 +267,7 @@
       aria-hidden="true"
       muted
       playsinline
-      preload="auto"
+      preload="metadata"
       poster="assets/assets/videos/splash_poster.jpg"
       disablePictureInPicture
       disableremoteplayback
@@ -520,8 +520,10 @@
         watchdogTimer = window.setTimeout(function () {
           if (disposed || appReady) return;
           metrics.watchdogAt = performance.now();
+          releaseVideo('startup-watchdog');
+          useFallbackWhenReady();
           if (retry) retry.hidden = false;
-        }, 15000);
+        }, 8000);
         if (reduceMotion) {
           releaseVideo('reduced-motion');
           useFallbackWhenReady();

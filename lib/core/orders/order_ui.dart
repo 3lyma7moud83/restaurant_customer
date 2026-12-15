@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../ui/app_motion.dart';
+import '../ui/app_design.dart';
 
 import 'order_status_utils.dart';
 import '../theme/app_theme.dart';
@@ -116,8 +117,6 @@ class _OrderSectionCardState extends State<OrderSectionCard> {
   Widget build(BuildContext context) {
     final animationDuration =
         AppMotion.duration(context, AppTheme.sectionTransitionDuration);
-    final shadowColor =
-        _hovered ? const Color(0x18000000) : const Color(0x10000000);
 
     return MouseRegion(
       onEnter: (_) => _setHovered(true),
@@ -128,17 +127,12 @@ class _OrderSectionCardState extends State<OrderSectionCard> {
         padding: widget.padding,
         decoration: BoxDecoration(
           color: Theme.of(context).colorScheme.surface,
-          borderRadius: BorderRadius.circular(24),
+          borderRadius: BorderRadius.circular(AppDesign.cardRadius),
           border: Border.all(
             color: Theme.of(context).colorScheme.outlineVariant,
           ),
-          boxShadow: [
-            BoxShadow(
-              color: shadowColor,
-              blurRadius: _hovered ? 28 : 22,
-              offset: Offset(0, _hovered ? 16 : 12),
-            ),
-          ],
+          boxShadow: AppDesign.shadows(Theme.of(context).colorScheme.shadow,
+              lifted: _hovered),
         ),
         child: widget.child,
       ),

@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../../core/ui/app_motion.dart';
+import '../../../core/ui/app_loading.dart';
+import '../../../core/ui/app_design.dart';
 
 import '../../../core/services/error_logger.dart';
 import '../../../core/theme/app_theme.dart';
@@ -36,6 +38,7 @@ class _ProfilePageState extends State<ProfilePage> {
   double? _originalLng;
 
   bool _loading = true;
+  bool _hasProfile = false;
   bool _savingProfile = false;
   bool _savingAddress = false;
   bool _contentVisible = kIsWeb;
@@ -97,6 +100,7 @@ class _ProfilePageState extends State<ProfilePage> {
       _originalHouse = _houseCtrl.text.trim();
       _originalLat = _selectedLat;
       _originalLng = _selectedLng;
+      _hasProfile = true;
     } catch (error, stack) {
       await ErrorLogger.logError(
         module: 'profile_page.loadProfile',
@@ -285,9 +289,9 @@ class _ProfilePageState extends State<ProfilePage> {
           ),
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
+      body: _loading && !_hasProfile
+          ? const AppPageSkeleton(layout: AppSkeletonLayout.profile)
+          : _error != null && !_hasProfile
               ? _errorView()
               : AnimatedPadding(
                   duration: AppMotion.duration(
@@ -307,6 +311,9 @@ class _ProfilePageState extends State<ProfilePage> {
                             ScrollViewKeyboardDismissBehavior.onDrag,
                         padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
                         children: [
+                          if (_error != null)
+                            AppLoadError(
+                                message: _error!, onRetry: _loadProfile),
                           _ProfileHeroCard(
                             name: _nameCtrl.text.trim(),
                             phone: _phoneCtrl.text.trim(),
@@ -570,15 +577,9 @@ class _SectionPanel extends StatelessWidget {
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: Theme.of(context).colorScheme.surface,
-        borderRadius: BorderRadius.circular(22),
+        borderRadius: BorderRadius.circular(AppDesign.cardRadius),
         border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
-        boxShadow: [
-          BoxShadow(
-            color: Theme.of(context).shadowColor.withValues(alpha: 0.12),
-            blurRadius: 16,
-            offset: Offset(0, 8),
-          ),
-        ],
+        boxShadow: AppDesign.shadows(Theme.of(context).colorScheme.shadow),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.end,

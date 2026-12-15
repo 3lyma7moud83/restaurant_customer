@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/services/error_logger.dart';
 import '../core/cache/local_reference_cache.dart';
+import '../core/time/restaurant_clock.dart';
 import 'session_manager.dart';
 
 class RestaurantsService {
@@ -15,6 +16,8 @@ class RestaurantsService {
   static const Duration _listCacheTtl = Duration(minutes: 2);
   static const Duration _restaurantCacheTtl = Duration(minutes: 10);
   static final _listCache = LocalReferenceCache('customer_restaurants');
+  static final _nearbyDisplayCache =
+      LocalReferenceCache('customer_nearby_display_v1');
   static final Map<String, _RestaurantListCacheEntry> _nearbyCache = {};
   static int _nearbyGeneration = 0;
 
@@ -27,6 +30,7 @@ class RestaurantsService {
         _client.auth.currentUser?.id ?? 'anonymous', 'all'));
     _nearbyGeneration++;
     _nearbyCache.clear();
+    unawaited(_nearbyDisplayCache.invalidateAll());
   }
 
   static void invalidateRestaurantCacheById(String identifier) {
@@ -194,20 +198,44 @@ class RestaurantsService {
         return visibleNearby;
       }
 
-      final rpcRows =
-          await SessionManager.instance.runWithValidSession<List<dynamic>>(
-        () => _client.rpc(
-          'get_nearby_restaurants',
-          params: {
-            'user_lat': latitude,
-            'user_lng': longitude,
-          },
-        ),
-      );
-
-      if (rpcRows == null) {
-        throw StateError('Nearby restaurants unavailable');
+      Future<List<Map<String, dynamic>>> loadRpc() async {
+        final rows = await SessionManager.instance
+            .runWithValidSession<List<dynamic>>(
+              () => _client.rpc(
+                'get_nearby_restaurants',
+                params: {
+                  'user_lat': latitude,
+                  'user_lng': longitude,
+                },
+              ),
+            )
+            .timeout(const Duration(seconds: 12));
+        if (rows == null) {
+          throw StateError('Nearby restaurants unavailable');
+        }
+        return rows
+            .whereType<Map>()
+            .map((r) => Map<String, dynamic>.from(r))
+            .toList();
       }
+
+      // Explicit refresh is authoritative and starts immediately. Persistence
+      // must never delay that RPC or make a cache failure block validation.
+      if (forceRefresh) {
+        _nearbyDisplayCache.invalidate(user, cacheKey);
+      }
+      final rpcRows = forceRefresh
+          ? await loadRpc()
+          : await _nearbyDisplayCache.read(
+              scope: user,
+              key: cacheKey,
+              ttl: _listCacheTtl,
+              allowStaleOnError: true,
+              isCurrent: () =>
+                  generation == _nearbyGeneration &&
+                  (_client.auth.currentUser?.id ?? 'anonymous') == user,
+              load: loadRpc);
+
       if (generation != _nearbyGeneration ||
           (_client.auth.currentUser?.id ?? 'anonymous') != user) {
         throw StateError('Nearby restaurants read superseded');
@@ -494,32 +522,37 @@ class RestaurantsService {
     Map<String, dynamic> restaurant, {
     DateTime? now,
   }) {
-    final openingMinute = _clockMinuteOf(
+    final openingTime = _clockMicrosecondsOf(
       restaurant['open_time'] ??
           restaurant['opening_time'] ??
           restaurant['opens_at'] ??
           restaurant['start_time'],
     );
-    final closingMinute = _clockMinuteOf(
+    final closingTime = _clockMicrosecondsOf(
       restaurant['close_time'] ??
           restaurant['closing_time'] ??
           restaurant['closes_at'] ??
           restaurant['end_time'],
     );
-    if (openingMinute == null || closingMinute == null) {
+    if (openingTime == null || closingTime == null) {
       return false;
     }
 
-    final current = now ?? DateTime.now();
-    final currentMinute = (current.hour * 60) + current.minute;
+    final current = RestaurantClock.cairoAt(now ?? DateTime.now());
+    final currentTime = _timeMicroseconds(current);
     return _isWithinOperatingWindow(
-      currentMinute: currentMinute,
-      openingMinute: openingMinute,
-      closingMinute: closingMinute,
+      currentTime: currentTime,
+      openingTime: openingTime,
+      closingTime: closingTime,
     );
   }
 
-  static int? _clockMinuteOf(dynamic value) {
+  static int _timeMicroseconds(DateTime value) =>
+      ((value.hour * 60 + value.minute) * 60 + value.second) * 1000000 +
+      value.millisecond * 1000 +
+      value.microsecond;
+
+  static int? _clockMicrosecondsOf(dynamic value) {
     final raw = _stringValue(value);
     if (raw == null) {
       return null;
@@ -527,33 +560,35 @@ class RestaurantsService {
 
     final parsedDate = DateTime.tryParse(raw);
     if (parsedDate != null) {
-      final local = parsedDate.toLocal();
-      return (local.hour * 60) + local.minute;
+      return _timeMicroseconds(RestaurantClock.cairoAt(parsedDate));
     }
 
-    final normalized = raw.replaceAll('.', ':').trim();
+    final normalized = raw.contains(':') ? raw : raw.replaceAll('.', ':');
 
     final amPmMatch = RegExp(
-      r'^(\d{1,2}):(\d{2})(?::\d{2})?\s*([aApP][mM])$',
+      r'^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?\s*([aApP][mM])$',
     ).firstMatch(normalized);
     if (amPmMatch != null) {
       final hour = int.tryParse(amPmMatch.group(1) ?? '');
       final minute = int.tryParse(amPmMatch.group(2) ?? '');
-      final meridiem = (amPmMatch.group(3) ?? '').toLowerCase();
+      final second = int.parse(amPmMatch.group(3) ?? '0');
+      final fraction = int.parse((amPmMatch.group(4) ?? '').padRight(6, '0'));
+      final meridiem = (amPmMatch.group(5) ?? '').toLowerCase();
       if (hour == null ||
           minute == null ||
           hour < 1 ||
           hour > 12 ||
           minute < 0 ||
-          minute > 59) {
+          minute > 59 ||
+          second > 59) {
         return null;
       }
       final hour24 = (hour % 12) + (meridiem == 'pm' ? 12 : 0);
-      return (hour24 * 60) + minute;
+      return ((hour24 * 60 + minute) * 60 + second) * 1000000 + fraction;
     }
 
     final hhmmMatch = RegExp(
-      r'^(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*(?:z|[+-]\d{2}(?::?\d{2})?))?$',
+      r'^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(?:\s*(?:z|[+-]\d{2}(?::?\d{2})?))?$',
       caseSensitive: false,
     ).firstMatch(normalized);
     if (hhmmMatch == null) {
@@ -562,30 +597,33 @@ class RestaurantsService {
 
     final hour = int.tryParse(hhmmMatch.group(1) ?? '');
     final minute = int.tryParse(hhmmMatch.group(2) ?? '');
+    final second = int.parse(hhmmMatch.group(3) ?? '0');
+    final fraction = int.parse((hhmmMatch.group(4) ?? '').padRight(6, '0'));
     if (hour == null ||
         minute == null ||
         hour < 0 ||
         hour > 23 ||
         minute < 0 ||
-        minute > 59) {
+        minute > 59 ||
+        second > 59) {
       return null;
     }
 
-    return (hour * 60) + minute;
+    return ((hour * 60 + minute) * 60 + second) * 1000000 + fraction;
   }
 
   static bool _isWithinOperatingWindow({
-    required int currentMinute,
-    required int openingMinute,
-    required int closingMinute,
+    required int currentTime,
+    required int openingTime,
+    required int closingTime,
   }) {
-    if (openingMinute == closingMinute) {
-      return true;
+    if (openingTime == closingTime) {
+      return false;
     }
-    if (openingMinute < closingMinute) {
-      return currentMinute >= openingMinute && currentMinute <= closingMinute;
+    if (openingTime < closingTime) {
+      return currentTime >= openingTime && currentTime <= closingTime;
     }
-    return currentMinute >= openingMinute || currentMinute <= closingMinute;
+    return currentTime >= openingTime || currentTime <= closingTime;
   }
 
   static double haversineDistanceMeters({
@@ -1113,14 +1151,15 @@ class RestaurantsService {
 
     final parsedDate = DateTime.tryParse(text);
     if (parsedDate != null) {
-      final local = parsedDate.toLocal();
+      final local = RestaurantClock.cairoAt(parsedDate);
       final hour = local.hour.toString().padLeft(2, '0');
       final minute = local.minute.toString().padLeft(2, '0');
       return '$hour:$minute';
     }
 
-    final normalized = text.replaceAll('.', ':');
-    final match = RegExp(r'^(\d{1,2}):(\d{2})(?::\d{2})?$').firstMatch(
+    final normalized = text.contains(':') ? text : text.replaceAll('.', ':');
+    final match =
+        RegExp(r'^(\d{1,2}):(\d{2})(?::\d{2}(?:\.\d{1,6})?)?$').firstMatch(
       normalized,
     );
     if (match != null) {

@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/ui/app_motion.dart';
@@ -9,8 +8,8 @@ import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../core/config/env.dart';
+import '../core/location/delivery_gps_service.dart';
 import '../core/location/location_service.dart';
-import '../core/services/error_logger.dart';
 import '../core/theme/app_theme.dart';
 import '../core/ui/app_snackbar.dart';
 import '../core/ui/input_focus_guard.dart';
@@ -24,6 +23,9 @@ class SelectAddressPage extends StatefulWidget {
     this.initialHouseNumber,
     this.initialCustomerName,
     this.initialCustomerPhone,
+    this.gpsService,
+    this.addressLookup,
+    this.tileProvider,
   });
 
   final double? initialLat;
@@ -32,18 +34,16 @@ class SelectAddressPage extends StatefulWidget {
   final String? initialHouseNumber;
   final String? initialCustomerName;
   final String? initialCustomerPhone;
+  final DeliveryGpsService? gpsService;
+  final Future<LocationAddressDetails?> Function(LatLng point)? addressLookup;
+  final TileProvider? tileProvider;
 
   @override
   State<SelectAddressPage> createState() => _SelectAddressPageState();
 }
 
-class _SelectAddressPageState extends State<SelectAddressPage>
-    with TickerProviderStateMixin {
-  static const double _goodAccuracyThresholdMeters = 150;
-  static const Duration _mapIdleDebounce = Duration(milliseconds: 250);
-  static const Duration _fastFixTimeout = Duration(seconds: 4);
-  static const Duration _streamFixTimeout = Duration(seconds: 6);
-  static const Duration _lastKnownLocationMaxAge = Duration(minutes: 3);
+class _SelectAddressPageState extends State<SelectAddressPage> {
+  static const Duration _mapIdleDebounce = Duration(milliseconds: 700);
   static const LatLng _fallbackCenter = LatLng(30.0444, 31.2357);
 
   final MapController _controller = MapController();
@@ -54,7 +54,6 @@ class _SelectAddressPageState extends State<SelectAddressPage>
   final ValueNotifier<LatLng> _centerNotifier =
       ValueNotifier<LatLng>(_fallbackCenter);
 
-  AnimationController? _moveController;
   Timer? _mapIdleTimer;
 
   String _statusMessage = 'جارٍ تحديد موقعك بدقة عالية...';
@@ -68,6 +67,7 @@ class _SelectAddressPageState extends State<SelectAddressPage>
   LatLng? _selectedPoint;
   LatLng? _currentLocationPoint;
   double? _gpsAccuracyMeters;
+  DeliveryGpsFailure? _gpsFailure;
 
   String? get _mapboxToken {
     try {
@@ -90,20 +90,24 @@ class _SelectAddressPageState extends State<SelectAddressPage>
   }
 
   String get _accuracyStatus {
+    if (_gpsFailure == DeliveryGpsFailure.inaccurate) return 'مرفوضة';
     final accuracy = _gpsAccuracyMeters;
     if (accuracy == null) {
-      return 'جاري القياس';
+      return 'غير متاحة';
     }
     if (accuracy <= 10) {
       return 'ممتازة';
     }
-    if (accuracy < _goodAccuracyThresholdMeters) {
+    if (accuracy <= 30) {
       return 'جيدة';
     }
     return 'ضعيفة';
   }
 
   Color get _accuracyColor {
+    if (_gpsFailure == DeliveryGpsFailure.inaccurate) {
+      return AppTheme.colorsOf(context).danger;
+    }
     final accuracy = _gpsAccuracyMeters;
     if (accuracy == null) {
       return AppTheme.colorsOf(context).textSecondary;
@@ -111,15 +115,11 @@ class _SelectAddressPageState extends State<SelectAddressPage>
     if (accuracy <= 10) {
       return AppTheme.colorsOf(context).success;
     }
-    if (accuracy < _goodAccuracyThresholdMeters) {
+    if (accuracy <= 30) {
       return AppTheme.colorsOf(context).warning;
     }
     return AppTheme.colorsOf(context).danger;
   }
-
-  bool get _hasGoodGpsFix =>
-      _gpsAccuracyMeters != null &&
-      _gpsAccuracyMeters! <= _goodAccuracyThresholdMeters;
 
   bool get _canConfirm =>
       _selectedPoint != null &&
@@ -146,16 +146,18 @@ class _SelectAddressPageState extends State<SelectAddressPage>
 
       final initialPoint = _selectedPoint;
       if (initialPoint != null) {
-        _controller.move(initialPoint, 16.5);
+        _controller.move(initialPoint, 18);
+        setState(() =>
+            _statusMessage = 'راجع موقع التسليم على الخريطة أو عدّله ثم أكد.');
+      } else {
+        unawaited(_centerOnUserLocation());
       }
-      unawaited(_centerOnUserLocation());
     });
   }
 
   @override
   void dispose() {
     _mapIdleTimer?.cancel();
-    _moveController?.dispose();
     _controller.dispose();
     _addressController.dispose();
     _houseNumberController.dispose();
@@ -166,185 +168,50 @@ class _SelectAddressPageState extends State<SelectAddressPage>
   }
 
   Future<void> _centerOnUserLocation() async {
-    if (locatingUser) {
-      return;
-    }
-    final timer = Stopwatch()..start();
+    if (locatingUser) return;
     final selectionNonce = ++_locationSelectionNonce;
-    _logLocationPhase('center_on_user_location.started');
-
     setState(() {
       locatingUser = true;
-      loadingAddress = true;
-      _statusMessage = 'جارٍ الحصول على GPS Fix بدقة عالية...';
+      _gpsFailure = null;
+      _statusMessage = 'جارٍ تحديد موقع GPS؛ يمكنك تحريك الدبوس يدوياً.';
     });
-
-    try {
-      final position = await _getBestCurrentPosition();
-      if (!mounted) {
-        return;
-      }
-      _logLocationPhase(
-        'center_on_user_location.position_ready',
-        stopwatch: timer,
-        details: 'accuracy=${position?.accuracy.toStringAsFixed(1) ?? 'null'} '
-            'timestamp=${position?.timestamp.toUtc().toIso8601String() ?? 'null'}',
-      );
-
-      if (position == null) {
-        setState(() {
-          loadingAddress = false;
-          _statusMessage =
-              'فعّل خدمة الموقع وامنح الصلاحية لتحديد عنوان التوصيل.';
-        });
-        return;
-      }
-
-      final point = LatLng(position.latitude, position.longitude);
+    final result = await (widget.gpsService ?? DeliveryGpsService()).acquire();
+    if (!mounted) return;
+    if (selectionNonce != _locationSelectionNonce) {
+      setState(() => locatingUser = false);
+      return;
+    }
+    final position = result.position;
+    if (position == null) {
+      setState(() {
+        locatingUser = false;
+        _gpsFailure = result.failure;
+        _gpsAccuracyMeters = result.rejectedAccuracy;
+        _statusMessage = switch (result.failure) {
+          DeliveryGpsFailure.serviceDisabled =>
+            'خدمة الموقع مغلقة. فعّلها أو حدد الموقع يدوياً.',
+          DeliveryGpsFailure.denied =>
+            'لم تُمنح صلاحية الموقع. أعد المحاولة أو حدد الموقع يدوياً.',
+          DeliveryGpsFailure.deniedForever =>
+            'صلاحية الموقع مرفوضة دائماً. افتح إعدادات التطبيق أو حدد الموقع يدوياً.',
+          DeliveryGpsFailure.timeout =>
+            'انتهت مهلة تحديد الموقع. أعد المحاولة أو حدد الموقع يدوياً.',
+          DeliveryGpsFailure.inaccurate =>
+            'قراءة GPS قديمة أو دقتها ضعيفة. أعد المحاولة أو حدد الموقع يدوياً.',
+          _ => 'تعذر تحديد الموقع. أعد المحاولة أو حدد الموقع يدوياً.',
+        };
+      });
+      return;
+    }
+    final point = LatLng(position.latitude, position.longitude);
+    setState(() {
+      locatingUser = false;
       _currentLocationPoint = point;
-      _gpsAccuracyMeters = position.accuracy.isFinite
-          ? position.accuracy
-          : _goodAccuracyThresholdMeters + 1;
-
-      if (!_hasGoodGpsFix) {
-        setState(() {
-          _statusMessage = 'جاري تحسين دقة الموقع...';
-        });
-      }
-
-      await _selectCenter(
-        point,
+      _gpsAccuracyMeters = position.accuracy;
+    });
+    await _selectCenter(point,
         animate: true,
-        statusMessage: _hasGoodGpsFix
-            ? 'جارٍ تحميل عنوان موقعك الحالي...'
-            : 'جاري تحسين دقة الموقع...',
-      );
-
-      if (_shouldRequestLocationRefinement(position)) {
-        unawaited(
-          _refineLocationFix(
-            selectionNonce: selectionNonce,
-            baseline: position,
-          ),
-        );
-      }
-    } catch (error, stack) {
-      await ErrorLogger.logError(
-        module: 'select_address_page.centerOnUserLocation',
-        error: error,
-        stack: stack,
-      );
-      if (mounted) {
-        _showSnack(ErrorLogger.userMessage);
-      }
-    } finally {
-      _logLocationPhase(
-        'center_on_user_location.finished',
-        stopwatch: timer,
-      );
-      if (mounted) {
-        setState(() => locatingUser = false);
-      }
-    }
-  }
-
-  Future<Position?> _getBestCurrentPosition() async {
-    final timer = Stopwatch()..start();
-    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
-    if (!serviceEnabled) {
-      _logLocationPhase('get_best_current_position.service_disabled');
-      return null;
-    }
-
-    var permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-    }
-
-    if (permission == LocationPermission.denied ||
-        permission == LocationPermission.deniedForever) {
-      _logLocationPhase('get_best_current_position.permission_denied');
-      return null;
-    }
-
-    final lastKnown = await _safeGetLastKnownPosition();
-    if (lastKnown != null) {
-      _logLocationPhase(
-        'get_best_current_position.last_known',
-        stopwatch: timer,
-        details: 'accuracy=${lastKnown.accuracy.toStringAsFixed(1)} '
-            'age_ms=${DateTime.now().toUtc().difference(lastKnown.timestamp.toUtc()).inMilliseconds}',
-      );
-      if (_isGoodPosition(lastKnown) && _isRecentPosition(lastKnown)) {
-        return lastKnown;
-      }
-      return lastKnown;
-    }
-
-    Position? best;
-    try {
-      best = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-        timeLimit: _fastFixTimeout,
-      );
-      _logLocationPhase(
-        'get_best_current_position.current_fix',
-        stopwatch: timer,
-        details: 'accuracy=${best.accuracy.toStringAsFixed(1)}',
-      );
-      if (_isGoodPosition(best)) {
-        return best;
-      }
-    } catch (_) {
-      _logLocationPhase(
-        'get_best_current_position.current_fix_failed',
-        stopwatch: timer,
-      );
-    }
-
-    try {
-      final stream = Geolocator.getPositionStream(
-        locationSettings: LocationSettings(
-          accuracy: LocationAccuracy.high,
-          distanceFilter: 0,
-          timeLimit: _streamFixTimeout,
-        ),
-      );
-
-      await for (final position in stream) {
-        if (best == null || position.accuracy < best.accuracy) {
-          best = position;
-        }
-        _logLocationPhase(
-          'get_best_current_position.stream_fix',
-          stopwatch: timer,
-          details: 'accuracy=${position.accuracy.toStringAsFixed(1)}',
-        );
-        if (_isGoodPosition(position)) {
-          return position;
-        }
-      }
-    } on TimeoutException {
-      return best;
-    } catch (_) {
-      return best;
-    }
-
-    return best;
-  }
-
-  bool _isGoodPosition(Position position) {
-    return position.accuracy.isFinite &&
-        position.accuracy <= _goodAccuracyThresholdMeters;
-  }
-
-  bool _isRecentPosition(Position position) {
-    final age = DateTime.now().toUtc().difference(position.timestamp.toUtc());
-    return age <= _lastKnownLocationMaxAge;
-  }
-
-  bool _shouldRequestLocationRefinement(Position position) {
-    return !_isGoodPosition(position) || !_isRecentPosition(position);
+        statusMessage: 'راجع الدبوس وحدد مدخل المبنى ثم أكد الموقع.');
   }
 
   Future<void> _selectCenter(
@@ -364,74 +231,18 @@ class _SelectAddressPageState extends State<SelectAddressPage>
     });
 
     if (animate) {
-      unawaited(_animateTo(point, zoom: 17));
+      _controller.move(point, 18);
     }
     await _resolveAddress(point);
     _logLocationPhase(
       'select_center.finished',
       stopwatch: timer,
-      details:
-          'lat=${point.latitude.toStringAsFixed(6)} lng=${point.longitude.toStringAsFixed(6)}',
     );
-  }
-
-  Future<void> _animateTo(
-    LatLng target, {
-    double? zoom,
-  }) async {
-    if (kIsWeb) {
-      _controller.move(target, zoom ?? 17);
-      return;
-    }
-
-    try {
-      final beginCenter = _controller.camera.center;
-      final beginZoom = _controller.camera.zoom;
-      final endZoom = zoom ?? beginZoom;
-
-      _moveController?.dispose();
-      final controller = AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 420),
-      );
-      _moveController = controller;
-
-      final curve = CurvedAnimation(
-        parent: controller,
-        curve: Curves.easeOutCubic,
-      );
-      final latTween = Tween<double>(
-        begin: beginCenter.latitude,
-        end: target.latitude,
-      );
-      final lngTween = Tween<double>(
-        begin: beginCenter.longitude,
-        end: target.longitude,
-      );
-      final zoomTween = Tween<double>(
-        begin: beginZoom,
-        end: endZoom,
-      );
-
-      controller.addListener(() {
-        _controller.move(
-          LatLng(
-            latTween.evaluate(curve),
-            lngTween.evaluate(curve),
-          ),
-          zoomTween.evaluate(curve),
-        );
-      });
-
-      await controller.forward();
-    } catch (_) {
-      _controller.move(target, zoom ?? 17);
-    }
   }
 
   Future<void> _resolveAddress(LatLng point) async {
     final token = _mapboxToken;
-    if (token == null) {
+    if (token == null && widget.addressLookup == null) {
       if (!mounted) {
         return;
       }
@@ -445,28 +256,22 @@ class _SelectAddressPageState extends State<SelectAddressPage>
 
     final requestId = ++_addressRequestId;
     final timer = Stopwatch()..start();
-    _logLocationPhase(
-      'resolve_address.started',
-      details:
-          'lat=${point.latitude.toStringAsFixed(6)} lng=${point.longitude.toStringAsFixed(6)}',
-    );
-    final details = await LocationService.getAddressDetails(
-      lat: point.latitude,
-      lng: point.longitude,
-      token: token,
-    );
+    _logLocationPhase('resolve_address.started');
+    final originalAddress = _addressController.text;
+    final originalHouseNumber = _houseNumberController.text;
+    final details = widget.addressLookup != null
+        ? await widget.addressLookup!(point)
+        : await LocationService.getAddressDetails(
+            lat: point.latitude,
+            lng: point.longitude,
+            token: token!,
+          );
 
     if (!mounted || requestId != _addressRequestId) {
       return;
     }
 
     if (details == null) {
-      _setControllerValue(
-        _addressController,
-        '',
-        focusNode: _addressFocusNode,
-        skipIfFocused: true,
-      );
       setState(() {
         loadingAddress = false;
         _statusMessage =
@@ -479,13 +284,16 @@ class _SelectAddressPageState extends State<SelectAddressPage>
       return;
     }
 
-    _setControllerValue(
-      _addressController,
-      details.address,
-      focusNode: _addressFocusNode,
-      skipIfFocused: true,
-    );
-    if ((details.houseNumber ?? '').trim().isNotEmpty) {
+    if (_addressController.text == originalAddress) {
+      _setControllerValue(
+        _addressController,
+        details.address,
+        focusNode: _addressFocusNode,
+        skipIfFocused: true,
+      );
+    }
+    if (_houseNumberController.text == originalHouseNumber &&
+        (details.houseNumber ?? '').trim().isNotEmpty) {
       _setControllerValue(
         _houseNumberController,
         details.houseNumber!.trim(),
@@ -496,14 +304,11 @@ class _SelectAddressPageState extends State<SelectAddressPage>
 
     setState(() {
       loadingAddress = false;
-      _statusMessage = _hasGoodGpsFix
-          ? 'تم تحديد الموقع. راجع العنوان ثم اضغط تأكيد الموقع.'
-          : 'جاري تحسين دقة الموقع...';
+      _statusMessage = 'راجع الدبوس والعنوان وحدد مدخل المبنى ثم أكد الموقع.';
     });
     _logLocationPhase(
       'resolve_address.finished',
       stopwatch: timer,
-      details: 'address_length=${details.address.length}',
     );
   }
 
@@ -516,6 +321,9 @@ class _SelectAddressPageState extends State<SelectAddressPage>
     }
 
     _mapIdleTimer?.cancel();
+    ++_locationSelectionNonce;
+    ++_addressRequestId;
+    _selectedPoint = center;
     if (!_mapIsMoving && mounted) {
       setState(() {
         _mapIsMoving = true;
@@ -536,32 +344,6 @@ class _SelectAddressPageState extends State<SelectAddressPage>
   }
 
   Future<void> _confirm() async {
-    if (!_hasGoodGpsFix) {
-      final proceed = await showDialog<bool>(
-        context: context,
-        animationStyle: AppMotion.overlayStyle(context),
-        builder: (context) => AlertDialog(
-          title: const Text('دقة الموقع ضعيفة'),
-          content: Text(
-            'دقة الموقع الحالية ${_gpsAccuracyMeters?.round() ?? '-'} متر.\n\nهل تريد متابعة حفظ الموقع الحالي؟',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('إلغاء'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('متابعة'),
-            ),
-          ],
-        ),
-      );
-
-      if (proceed != true) {
-        return;
-      }
-    }
     if (!mounted) {
       return;
     }
@@ -624,112 +406,13 @@ class _SelectAddressPageState extends State<SelectAddressPage>
     AppSnackBar.show(context, message: message);
   }
 
-  Future<Position?> _safeGetLastKnownPosition() async {
-    try {
-      return await Geolocator.getLastKnownPosition();
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<void> _refineLocationFix({
-    required int selectionNonce,
-    required Position baseline,
-  }) async {
-    final timer = Stopwatch()..start();
-    _logLocationPhase(
-      'refine_location_fix.started',
-      details: 'accuracy=${baseline.accuracy.toStringAsFixed(1)}',
-    );
-
-    Position? improved;
-    try {
-      improved = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.bestForNavigation,
-        timeLimit: _streamFixTimeout,
-      );
-    } catch (_) {
-      try {
-        improved = await Geolocator.getPositionStream(
-          locationSettings: LocationSettings(
-            accuracy: LocationAccuracy.bestForNavigation,
-            distanceFilter: 0,
-            timeLimit: _streamFixTimeout,
-          ),
-        ).first.timeout(_streamFixTimeout);
-      } on TimeoutException {
-        improved = null;
-      } catch (_) {
-        improved = null;
-      }
-    }
-
-    if (!mounted ||
-        improved == null ||
-        selectionNonce != _locationSelectionNonce ||
-        _mapIsMoving) {
-      _logLocationPhase(
-        'refine_location_fix.skipped',
-        stopwatch: timer,
-      );
-      return;
-    }
-
-    final baselineAccuracy =
-        baseline.accuracy.isFinite ? baseline.accuracy : double.infinity;
-    final improvedAccuracy =
-        improved.accuracy.isFinite ? improved.accuracy : double.infinity;
-    if (improvedAccuracy >= baselineAccuracy - 5) {
-      _logLocationPhase(
-        'refine_location_fix.not_better',
-        stopwatch: timer,
-        details:
-            'baseline=${baselineAccuracy.toStringAsFixed(1)} improved=${improvedAccuracy.toStringAsFixed(1)}',
-      );
-      return;
-    }
-
-    final currentSelected = _selectedPoint;
-    if (currentSelected != null) {
-      final drift = Geolocator.distanceBetween(
-        baseline.latitude,
-        baseline.longitude,
-        currentSelected.latitude,
-        currentSelected.longitude,
-      );
-      if (drift > 40) {
-        _logLocationPhase(
-          'refine_location_fix.cancelled_after_manual_move',
-          stopwatch: timer,
-          details: 'drift_m=${drift.toStringAsFixed(1)}',
-        );
-        return;
-      }
-    }
-
-    final improvedPoint = LatLng(improved.latitude, improved.longitude);
-    _currentLocationPoint = improvedPoint;
-    _gpsAccuracyMeters = improvedAccuracy;
-    await _selectCenter(
-      improvedPoint,
-      statusMessage: 'تم تحسين دقة الموقع. جارٍ تحديث العنوان...',
-    );
-    _logLocationPhase(
-      'refine_location_fix.finished',
-      stopwatch: timer,
-      details: 'accuracy=${improvedAccuracy.toStringAsFixed(1)}',
-    );
-  }
-
   void _logLocationPhase(
     String phase, {
     Stopwatch? stopwatch,
-    String? details,
   }) {
     final elapsed =
         stopwatch == null ? '' : ' elapsed_ms=${stopwatch.elapsedMilliseconds}';
-    final suffix = details == null || details.trim().isEmpty ? '' : ' $details';
-    debugPrint('[SelectAddressPage] phase=$phase$elapsed$suffix');
+    debugPrint('[SelectAddressPage] phase=$phase$elapsed');
   }
 
   @override
@@ -745,12 +428,14 @@ class _SelectAddressPageState extends State<SelectAddressPage>
             mapController: _controller,
             options: MapOptions(
               initialCenter: initialCenter,
-              initialZoom: _selectedPoint == null ? 13 : 17,
+              initialZoom: _selectedPoint == null ? 13 : 18,
+              maxZoom: 20,
               onPositionChanged: _handlePositionChanged,
             ),
             children: [
               TileLayer(
                 urlTemplate: _tileUrlTemplate,
+                tileProvider: widget.tileProvider,
               ),
               if (_currentLocationPoint != null)
                 MarkerLayer(
@@ -867,6 +552,15 @@ class _SelectAddressPageState extends State<SelectAddressPage>
                           ),
                         ),
                         const SizedBox(height: 12),
+                        if (_gpsFailure == DeliveryGpsFailure.deniedForever ||
+                            _gpsFailure == DeliveryGpsFailure.serviceDisabled)
+                          TextButton(
+                            onPressed: () =>
+                                _gpsFailure == DeliveryGpsFailure.deniedForever
+                                    ? Geolocator.openAppSettings()
+                                    : Geolocator.openLocationSettings(),
+                            child: const Text('فتح الإعدادات'),
+                          ),
                         _AccuracySummary(
                           accuracyMeters: _gpsAccuracyMeters,
                           status: _accuracyStatus,
@@ -985,8 +679,8 @@ class _AccuracySummary extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final accuracyText = accuracyMeters == null
-        ? 'جاري قياس الدقة'
-        : 'دقة الموقع ${accuracyMeters!.round()}m';
+        ? 'دقة GPS غير متاحة'
+        : 'دقة GPS التقريبية ${accuracyMeters!.round()} متر';
 
     return Container(
       width: double.infinity,

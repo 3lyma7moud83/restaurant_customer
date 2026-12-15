@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:ui';
 
+import 'package:crypto/crypto.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
@@ -14,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../core/config/app_firebase_options.dart';
+import '../../core/navigation/customer_web_router.dart';
 import '../../core/orders/order_status_utils.dart';
 import '../../core/realtime/realtime_channel_controller.dart';
 import '../../core/services/error_logger.dart';
@@ -637,6 +639,24 @@ class _AndroidNotificationPresentation {
 const String _notificationTokensTable = 'customer_device_tokens';
 const String _notificationTokenColumn = 'fcm_token';
 const String _notificationTokenConflictColumns = 'user_id,fcm_token';
+
+/// Reports only token presence, including for unexpectedly short tokens.
+@visibleForTesting
+String notificationTokenLogValue(String? token) =>
+    token == null || token.trim().isEmpty ? '<empty>' : '<redacted>';
+
+/// Preserve replay identity without storing a device token in security events.
+@visibleForTesting
+String notificationTokenReplayKey({
+  required String operation,
+  required String userId,
+  required String token,
+  String? reason,
+}) {
+  final digest = sha256.convert(utf8.encode(token)).toString();
+  return '$operation:$userId:$digest${reason == null ? '' : ':$reason'}';
+}
+
 const String _registerTokenRpc = 'upsert_customer_device_token';
 const String _deactivateTokenRpc = 'deactivate_customer_device_token';
 const String _installationIdStorageKey =
@@ -892,13 +912,12 @@ class AppNotificationService with WidgetsBindingObserver {
   }
 
   void markUiReadyForNotificationNavigation() {
-    if (_uiReadyForNotificationNavigation) {
-      return;
+    if (!_uiReadyForNotificationNavigation) {
+      _uiReadyForNotificationNavigation = true;
+      _logAndroidNotificationFlow('INIT', {
+        'stage': 'notification_navigation_ui_ready',
+      });
     }
-    _uiReadyForNotificationNavigation = true;
-    _logAndroidNotificationFlow('INIT', {
-      'stage': 'notification_navigation_ui_ready',
-    });
     _scheduleNotificationTapDrain();
   }
 
@@ -2105,7 +2124,12 @@ class AppNotificationService with WidgetsBindingObserver {
         0x51A1A9;
   }
 
-  void _queueInitialWebLaunchNotificationTap() {
+  void captureInitialWebLaunchNotificationTap() {
+    // The web router removes launch query parameters from its reported URL.
+    _queueInitialWebLaunchNotificationTap(clearQuery: false);
+  }
+
+  void _queueInitialWebLaunchNotificationTap({bool clearQuery = true}) {
     if (!kIsWeb) {
       return;
     }
@@ -2118,9 +2142,10 @@ class AppNotificationService with WidgetsBindingObserver {
     }
 
     final payload = <String, String>{
-      for (final entry in query.entries)
-        if (_normalizeDataValue(entry.value) != null)
-          entry.key: _normalizeDataValue(entry.value)!,
+      if (screen != null) 'screen': screen,
+      if (orderId != null) 'order_id': orderId,
+      if (_normalizeDataValue(query['click_action']) case final action?)
+        'click_action': action,
     };
     if (payload.isEmpty) {
       return;
@@ -2128,7 +2153,7 @@ class AppNotificationService with WidgetsBindingObserver {
 
     _queueNotificationTap(payload, source: 'web_launch_url');
     _scheduleNotificationTapDrain();
-    clearWebLaunchNotificationQueryParameters();
+    if (clearQuery) clearWebLaunchNotificationQueryParameters();
   }
 
   Future<void> _handleForegroundMessage(RemoteMessage message) async {
@@ -2418,7 +2443,7 @@ class AppNotificationService with WidgetsBindingObserver {
       return;
     }
 
-    while (_pendingNotificationTaps.isNotEmpty) {
+    while (_pendingNotificationTaps.isNotEmpty && _canRouteTap(navigator)) {
       final intent = _pendingNotificationTaps.removeAt(0);
       final screen = _resolveScreenFromData(intent.data);
       if (screen == null) {
@@ -2431,6 +2456,12 @@ class AppNotificationService with WidgetsBindingObserver {
         source: intent.source,
       );
     }
+  }
+
+  bool _canRouteTap(NavigatorState navigator) {
+    if (!navigator.mounted || _currentSupabaseUserOrNull == null) return false;
+    final delegate = Router.maybeOf(navigator.context)?.routerDelegate;
+    return delegate is! CustomerWebRouter || delegate.hasVerifiedSession;
   }
 
   Future<void> _navigateToScreen(
@@ -2446,6 +2477,11 @@ class AppNotificationService with WidgetsBindingObserver {
       // until auth is restored. This guard protects direct callers too.
       return;
     }
+    bool canNavigate() =>
+        _canRouteTap(navigator) &&
+        _currentSupabaseUserOrNull?.id == signedInUser.id;
+    bool openOrdersRoute() =>
+        CustomerWebRouter.open(navigator.context, CustomerRoute.orders);
 
     final orderId = _normalizeDataValue(data['order_id']);
     switch (normalizedScreen) {
@@ -2458,7 +2494,7 @@ class AppNotificationService with WidgetsBindingObserver {
           '[FCM][tap:$source] opening OrderTrackingPage order=$orderId.',
         );
         await InputFocusGuard.prepareForUiTransition();
-        if (!navigator.mounted) {
+        if (!canNavigate()) {
           return;
         }
         await navigator.push(
@@ -2475,7 +2511,7 @@ class AppNotificationService with WidgetsBindingObserver {
           '[FCM][tap:$source] opening OrderDetailsPage order=$orderId.',
         );
         await InputFocusGuard.prepareForUiTransition();
-        if (!navigator.mounted) {
+        if (!canNavigate()) {
           return;
         }
         await navigator.push(
@@ -2495,7 +2531,7 @@ class AppNotificationService with WidgetsBindingObserver {
           '[FCM][tap:$source] opening OrderChatPage order=$orderId.',
         );
         await InputFocusGuard.prepareForUiTransition();
-        if (!navigator.mounted) {
+        if (!canNavigate()) {
           return;
         }
         await navigator.push(
@@ -2522,7 +2558,7 @@ class AppNotificationService with WidgetsBindingObserver {
             '[FCM][tap:$source] opening current OrderTrackingPage order=$targetOrderId.',
           );
           await InputFocusGuard.prepareForUiTransition();
-          if (!navigator.mounted) {
+          if (!canNavigate()) {
             return;
           }
           await navigator.push(
@@ -2534,7 +2570,10 @@ class AppNotificationService with WidgetsBindingObserver {
         }
         debugPrint('[FCM][tap:$source] opening OrdersPage current fallback.');
         await InputFocusGuard.prepareForUiTransition();
-        if (!navigator.mounted) {
+        if (!canNavigate()) {
+          return;
+        }
+        if (openOrdersRoute()) {
           return;
         }
         await navigator.push(
@@ -2551,7 +2590,7 @@ class AppNotificationService with WidgetsBindingObserver {
             '[FCM][tap:$source] opening OrderTrackingPage order=$orderId via orders fallback.',
           );
           await InputFocusGuard.prepareForUiTransition();
-          if (!navigator.mounted) {
+          if (!canNavigate()) {
             return;
           }
           await navigator.push(
@@ -2563,7 +2602,10 @@ class AppNotificationService with WidgetsBindingObserver {
         }
         debugPrint('[FCM][tap:$source] opening OrdersPage.');
         await InputFocusGuard.prepareForUiTransition();
-        if (!navigator.mounted) {
+        if (!canNavigate()) {
+          return;
+        }
+        if (openOrdersRoute()) {
           return;
         }
         await navigator.push(
@@ -2577,7 +2619,10 @@ class AppNotificationService with WidgetsBindingObserver {
       case 'orders_history':
         debugPrint('[FCM][tap:$source] opening OrdersPage history surface.');
         await InputFocusGuard.prepareForUiTransition();
-        if (!navigator.mounted) {
+        if (!canNavigate()) {
+          return;
+        }
+        if (openOrdersRoute()) {
           return;
         }
         await navigator.push(
@@ -2852,7 +2897,11 @@ class AppNotificationService with WidgetsBindingObserver {
       platformName: platformName,
     );
     if (!RpcSecurityService.instance.allowLocalAction(
-      'upsert_customer_device_token:${user.id}:$normalizedToken',
+      notificationTokenReplayKey(
+        operation: 'upsert_customer_device_token',
+        userId: user.id,
+        token: normalizedToken,
+      ),
       window: const Duration(seconds: 2),
     )) {
       debugPrint(
@@ -3098,7 +3147,12 @@ class AppNotificationService with WidgetsBindingObserver {
 
     final nowIso = DateTime.now().toUtc().toIso8601String();
     if (!RpcSecurityService.instance.allowLocalAction(
-      'deactivate_customer_device_token:$userId:$normalizedToken:$reason',
+      notificationTokenReplayKey(
+        operation: 'deactivate_customer_device_token',
+        userId: userId,
+        token: normalizedToken,
+        reason: reason,
+      ),
       window: const Duration(seconds: 2),
     )) {
       debugPrint(
@@ -3241,15 +3295,7 @@ class AppNotificationService with WidgetsBindingObserver {
     };
   }
 
-  String _maskToken(String? token) {
-    if (token == null || token.isEmpty) {
-      return '<empty>';
-    }
-    if (token.length <= 12) {
-      return token;
-    }
-    return '${token.substring(0, 6)}...${token.substring(token.length - 6)}';
-  }
+  String _maskToken(String? token) => notificationTokenLogValue(token);
 
   void _logWebPermissionState(
     String? permission, {
@@ -3275,12 +3321,7 @@ class AppNotificationService with WidgetsBindingObserver {
       return;
     }
 
-    final normalized = token?.trim();
-    if (normalized == null || normalized.isEmpty) {
-      debugPrint('[FCM][web][debug][$reason] token=<empty>');
-      return;
-    }
-    debugPrint('[FCM][web][debug][$reason] token(full)=$normalized');
+    debugPrint('[FCM][web][debug][$reason] token=${_maskToken(token)}');
   }
 }
 

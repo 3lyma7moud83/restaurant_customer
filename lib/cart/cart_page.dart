@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/ui/app_motion.dart';
+import '../core/ui/app_loading.dart';
+import '../core/ui/app_design.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/localization/app_localizations.dart';
@@ -56,6 +58,7 @@ class _CartPageState extends State<CartPage> {
   bool _contentVisible = kIsWeb;
 
   bool loadingProfile = true;
+  String? _profileLoadError;
   bool creatingOrder = false;
   bool _applyingDiscount = false;
   bool _didSyncAddress = false;
@@ -263,6 +266,12 @@ class _CartPageState extends State<CartPage> {
   }
 
   Future<void> _loadProfile() async {
+    if (mounted) {
+      setState(() {
+        loadingProfile = true;
+        _profileLoadError = null;
+      });
+    }
     try {
       final profileFuture = _profileService.getOrCreateProfile();
       final addressFuture = CustomerAddressService.getPrimaryAddress();
@@ -309,6 +318,7 @@ class _CartPageState extends State<CartPage> {
       }
     } catch (_) {
       if (mounted) {
+        _profileLoadError = context.tr('cart.profile_load_error');
         _showSnack(context.tr('cart.profile_load_error'));
       }
     } finally {
@@ -383,12 +393,12 @@ class _CartPageState extends State<CartPage> {
   }
 
   Future<void> _openLocationPicker(CartController cart) async {
-    if (cart.isLocked) {
+    if (cart.isLocked || creatingOrder) {
       return;
     }
 
     await InputFocusGuard.prepareForUiTransition(context: context);
-    if (!mounted) {
+    if (!mounted || creatingOrder || cart.isLocked) {
       return;
     }
 
@@ -407,7 +417,7 @@ class _CartPageState extends State<CartPage> {
       ),
     );
 
-    if (result == null || !mounted) {
+    if (result == null || !mounted || creatingOrder || cart.isLocked) {
       return;
     }
 
@@ -529,26 +539,32 @@ class _CartPageState extends State<CartPage> {
       return;
     }
 
-    await _saveCustomerProfileForCheckout();
-    await _saveDefaultAddressIfRequested(cart);
-
-    final session = await SessionManager.instance.ensureValidSession(
-      requireSession: true,
-    );
-    final user = session?.user;
-    if (user == null) {
-      return;
-    }
-
-    final fullAddress = OrdersService.composeDeliveryAddress(
-      address: cart.deliveryAddress!,
-      buildingNumber: houseNumberCtrl.text,
-    );
-    final pricing = _pricingFor(cart);
-
+    final confirmedLat = cart.deliveryLat!;
+    final confirmedLng = cart.deliveryLng!;
     setState(() => creatingOrder = true);
 
     try {
+      await _saveCustomerProfileForCheckout();
+      await _saveDefaultAddressIfRequested(cart);
+
+      final session = await SessionManager.instance.ensureValidSession(
+        requireSession: true,
+      );
+      final user = session?.user;
+      if (!mounted || user == null) {
+        return;
+      }
+      if (cart.deliveryLat != confirmedLat ||
+          cart.deliveryLng != confirmedLng) {
+        _showSnack('تغير موقع التوصيل. راجعه ثم أعد تأكيد الطلب.');
+        return;
+      }
+      final fullAddress = OrdersService.composeDeliveryAddress(
+        address: cart.deliveryAddress!,
+        buildingNumber: houseNumberCtrl.text,
+      );
+      final pricing = _pricingFor(cart);
+
       final orderId = await OrdersService.createOrder(
         CreateOrderInput(
           userId: user.id,
@@ -561,8 +577,8 @@ class _CartPageState extends State<CartPage> {
           floorNumber: '',
           landmark: '',
           notes: '',
-          customerLat: cart.deliveryLat!,
-          customerLng: cart.deliveryLng!,
+          customerLat: confirmedLat,
+          customerLng: confirmedLng,
           totalPrice: pricing.finalTotal,
           deliveryCost: cart.deliveryCost,
           paymentMethod: cart.selectedPaymentMethod?.value,
@@ -667,7 +683,7 @@ class _CartPageState extends State<CartPage> {
     }
 
     try {
-      final saved = await CustomerAddressService.savePrimaryAddress(
+      await CustomerAddressService.savePrimaryAddress(
         primaryAddress: addressCtrl.text.trim(),
         houseApartmentNo: houseNumberCtrl.text.trim(),
         area: '',
@@ -676,14 +692,6 @@ class _CartPageState extends State<CartPage> {
         lng: cart.deliveryLng,
       );
 
-      if (!cart.isLocked && saved.lat != null && saved.lng != null) {
-        cart.setDeliveryLocation(
-          address: saved.primaryAddress,
-          lat: saved.lat!,
-          lng: saved.lng!,
-          houseNumber: saved.houseApartmentNo,
-        );
-      }
     } catch (error, stack) {
       await ErrorLogger.logError(
         module: 'cart_page.saveDefaultAddressIfRequested',
@@ -876,60 +884,67 @@ class _CartPageState extends State<CartPage> {
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       appBar: AppBar(title: Text(context.tr('cart.title'))),
-      body: loadingProfile
-          ? const Center(child: CircularProgressIndicator())
-          : AnimatedOpacity(
-              opacity: _contentVisible ? 1 : 0,
-              duration: AppMotion.duration(
-                  context, const Duration(milliseconds: 240)),
-              curve: Curves.easeOutCubic,
-              child: AppConstrainedContent(
-                child: cart.items.isEmpty && !cart.isLocked
-                    ? const _CartEmptyState()
-                    : ListView(
-                        physics: AppTheme.bouncingScrollPhysics,
-                        keyboardDismissBehavior:
-                            ScrollViewKeyboardDismissBehavior.onDrag,
-                        padding: const EdgeInsets.fromLTRB(0, 0, 0, 24),
-                        children: [
-                          if (cart.isLocked) ...[
-                            _ActiveOrderCard(
-                              order: _activeOrder,
-                              onOpenOrder: () => unawaited(_openCurrentOrder()),
-                              fallbackOrderId: cart.activeOrderId,
-                            ),
-                            const SizedBox(height: 16),
-                          ],
-                          _SectionCard(
-                            title: context.tr('cart.items_section'),
-                            child: Column(
-                              children: cart.items
-                                  .map(
-                                    (item) => Padding(
-                                      padding:
-                                          const EdgeInsets.only(bottom: 12),
-                                      child: _CartLineItem(
-                                        item: item,
-                                        locked: cart.isLocked || creatingOrder,
-                                        onIncrement: () =>
-                                            _incrementCartItem(cart, item),
-                                        onDecrement: () =>
-                                            _decrementCartItem(cart, item),
-                                        onDelete: () =>
-                                            _deleteCartItem(cart, item),
-                                        onNoteChanged: (value) =>
-                                            cart.updateItemNote(item.id, value),
-                                      ),
-                                    ),
-                                  )
-                                  .toList(growable: false),
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                          _SectionCard(
-                            title: context.tr('cart.customer_section'),
-                            child: Column(
+      body: AnimatedOpacity(
+        opacity: loadingProfile || _contentVisible ? 1 : 0,
+        duration:
+            AppMotion.duration(context, const Duration(milliseconds: 240)),
+        curve: Curves.easeOutCubic,
+        child: AppConstrainedContent(
+          child: cart.items.isEmpty && !cart.isLocked
+              ? const _CartEmptyState()
+              : ListView(
+                  physics: AppTheme.bouncingScrollPhysics,
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  padding: const EdgeInsets.fromLTRB(0, 0, 0, 24),
+                  children: [
+                    if (cart.isLocked) ...[
+                      _ActiveOrderCard(
+                        order: _activeOrder,
+                        onOpenOrder: () => unawaited(_openCurrentOrder()),
+                        fallbackOrderId: cart.activeOrderId,
+                      ),
+                      const SizedBox(height: 16),
+                    ],
+                    _SectionCard(
+                      title: context.tr('cart.items_section'),
+                      child: Column(
+                        children: cart.items
+                            .map(
+                              (item) => Padding(
+                                padding: const EdgeInsets.only(bottom: 12),
+                                child: _CartLineItem(
+                                  item: item,
+                                  locked: cart.isLocked || creatingOrder,
+                                  onIncrement: () =>
+                                      _incrementCartItem(cart, item),
+                                  onDecrement: () =>
+                                      _decrementCartItem(cart, item),
+                                  onDelete: () => _deleteCartItem(cart, item),
+                                  onNoteChanged: (value) =>
+                                      cart.updateItemNote(item.id, value),
+                                ),
+                              ),
+                            )
+                            .toList(growable: false),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    _SectionCard(
+                      title: context.tr('cart.customer_section'),
+                      child: loadingProfile
+                          ? const AppShimmer(
+                              child: Column(children: [
+                              AppSkeletonBlock(height: 52, radius: 14),
+                              SizedBox(height: 12),
+                              AppSkeletonBlock(height: 52, radius: 14),
+                            ]))
+                          : Column(
                               children: [
+                                if (_profileLoadError != null)
+                                  AppLoadError(
+                                      message: _profileLoadError!,
+                                      onRetry: _loadProfile),
                                 TextField(
                                   controller: nameCtrl,
                                   enabled: !cart.isLocked && !creatingOrder,
@@ -958,269 +973,257 @@ class _CartPageState extends State<CartPage> {
                                 ),
                               ],
                             ),
-                          ),
-                          const SizedBox(height: 16),
-                          _SectionCard(
-                            title: context.tr('cart.address_section'),
-                            trailing: cart.isLocked
-                                ? null
-                                : TextButton.icon(
-                                    onPressed: creatingOrder
-                                        ? null
-                                        : () => _openLocationPicker(cart),
-                                    icon: const Icon(Icons.map_outlined,
-                                        size: 18),
-                                    label: const Text(
-                                      'تحديد الموقع من الخريطة',
-                                    ),
-                                  ),
-                            child: Column(
-                              children: [
-                                TextField(
-                                  controller: addressCtrl,
-                                  enabled: !cart.isLocked && !creatingOrder,
-                                  onTapOutside: (_) =>
-                                      InputFocusGuard.dismiss(),
-                                  textAlign: TextAlign.right,
-                                  minLines: 2,
-                                  maxLines: 3,
-                                  decoration: InputDecoration(
-                                    labelText:
-                                        context.tr('cart.delivery_address'),
-                                    hintText: 'اكتب العنوان أو حدده من الخريطة',
-                                    prefixIcon:
-                                        const Icon(Icons.location_on_outlined),
-                                    suffixIcon: cart.isLocked || creatingOrder
-                                        ? null
-                                        : IconButton(
-                                            onPressed: () =>
-                                                _openLocationPicker(cart),
-                                            icon:
-                                                const Icon(Icons.map_outlined),
-                                          ),
-                                  ),
-                                ),
-                                const SizedBox(height: 12),
-                                TextField(
-                                  controller: houseNumberCtrl,
-                                  enabled: !cart.isLocked && !creatingOrder,
-                                  onTapOutside: (_) =>
-                                      InputFocusGuard.dismiss(),
-                                  textAlign: TextAlign.right,
-                                  decoration: const InputDecoration(
-                                    labelText: 'رقم العمارة',
-                                    hintText: 'مثال: 12',
-                                    prefixIcon: Icon(Icons.apartment_outlined),
-                                  ),
-                                ),
-                                if (!cart.isLocked) ...[
-                                  const SizedBox(height: 12),
-                                  Material(
-                                    type: MaterialType.transparency,
-                                    child: CheckboxListTile(
-                                      value: _saveAddressAsDefault,
-                                      onChanged: creatingOrder
-                                          ? null
-                                          : (value) {
-                                              setState(
-                                                () => _saveAddressAsDefault =
-                                                    value ?? false,
-                                              );
-                                            },
-                                      controlAffinity:
-                                          ListTileControlAffinity.leading,
-                                      contentPadding: EdgeInsets.zero,
-                                      title: const Text(
-                                        'حفظ التعديلات كعنوان افتراضي للحساب',
-                                        textAlign: TextAlign.right,
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.w800,
-                                        ),
-                                      ),
-                                      subtitle: const Text(
-                                        'اترك الخيار غير محدد لاستخدام العنوان لهذا الطلب فقط.',
-                                        textAlign: TextAlign.right,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                                if (cart.hasLocation) ...[
-                                  const SizedBox(height: 12),
-                                  _LocationPreview(
-                                    address: cart.deliveryAddress ?? '',
-                                    lat: cart.deliveryLat!,
-                                    lng: cart.deliveryLng!,
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                          _SectionCard(
-                            title: context.tr('cart.payment_section'),
-                            child: Column(
-                              children: [
-                                _PaymentMethodTile(
-                                  title: context.tr('cart.payment_cash'),
-                                  subtitle:
-                                      context.tr('cart.payment_cash_subtitle'),
-                                  icon: Icons.payments_outlined,
-                                  selected: cart.selectedPaymentMethod ==
-                                      CartPaymentMethod.cash,
-                                  enabled: !cart.isLocked && !creatingOrder,
-                                  onTap: () => cart
-                                      .setPaymentMethod(CartPaymentMethod.cash),
-                                ),
-                                const SizedBox(height: 10),
-                                _PaymentMethodTile(
-                                  title: context.tr('cart.payment_visa'),
-                                  subtitle:
-                                      context.tr('cart.payment_visa_soon'),
-                                  icon: Icons.credit_card_rounded,
-                                  selected: false,
-                                  enabled: false,
-                                  tooltip: context.tr('cart.payment_visa_soon'),
-                                  onTap: () {},
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-                          _SectionCard(
-                            title: context.tr('cart.discount_section'),
-                            child: _DiscountCodeSection(
-                              codeController: discountCodeCtrl,
-                              applying: _applyingDiscount,
-                              locked: cart.isLocked || creatingOrder,
-                              hasAppliedDiscount:
-                                  pricing.appliedDiscount != null,
-                              feedback: _discountFeedback,
-                              feedbackIsError: _discountFeedbackIsError,
-                              discountTypeLabel: pricing.appliedDiscount == null
+                    ),
+                    const SizedBox(height: 16),
+                    _SectionCard(
+                      title: context.tr('cart.address_section'),
+                      trailing: cart.isLocked
+                          ? null
+                          : TextButton.icon(
+                              onPressed: creatingOrder
                                   ? null
-                                  : context.tr(
-                                      pricing.appliedDiscount!.type ==
-                                              DiscountType.percentage
-                                          ? 'cart.discount_type_percentage'
-                                          : 'cart.discount_type_fixed',
-                                    ),
-                              onApply: () => _applyDiscountCode(cart),
-                              onRemove: () => _clearAppliedDiscount(
-                                clearFeedback: true,
+                                  : () => _openLocationPicker(cart),
+                              icon: const Icon(Icons.map_outlined, size: 18),
+                              label: const Text(
+                                'تحديد الموقع من الخريطة',
                               ),
                             ),
-                          ),
-                          const SizedBox(height: 16),
-                          _SectionCard(
-                            title: context.tr('cart.price_summary'),
-                            child: Column(
-                              children: [
-                                _PriceRow(
-                                  label: context.tr('cart.subtotal'),
-                                  value: localizedCurrency(context, subtotal),
-                                ),
-                                const SizedBox(height: 10),
-                                _PriceRow(
-                                  label: context.tr('cart.delivery'),
-                                  value: localizedCurrency(
-                                    context,
-                                    pricing.delivery,
-                                  ),
-                                ),
-                                if (pricing.appliedDiscount != null) ...[
-                                  const SizedBox(height: 10),
-                                  _PriceRow(
-                                    label: context.tr('cart.discount_before'),
-                                    value: localizedCurrency(
-                                      context,
-                                      pricing.beforeDiscount,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 10),
-                                  _PriceRow(
-                                    label: context.tr('cart.discount_value'),
-                                    value:
-                                        '- ${localizedCurrency(context, pricing.discount)}',
-                                    valueColor:
-                                        AppTheme.colorsOf(context).success,
-                                  ),
-                                ],
-                                const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
-                                  child: Divider(height: 1),
-                                ),
-                                _PriceRow(
-                                  label: pricing.appliedDiscount == null
-                                      ? context.tr('cart.total')
-                                      : context.tr('cart.discount_final'),
-                                  value: localizedCurrency(context, total),
-                                  emphasized: true,
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 18),
-                          if (!cart.hasLocation && !cart.isLocked)
-                            OutlinedButton.icon(
-                              onPressed: () => _openLocationPicker(cart),
-                              icon: const Icon(Icons.location_on_outlined),
-                              label: Text(context.tr('cart.select_on_map')),
-                            ),
-                          if (cart.hasLocation && !cart.isLocked)
-                            ElevatedButton(
-                              onPressed: creatingOrder || !hasPaymentMethod
+                      child: Column(
+                        children: [
+                          TextField(
+                            controller: addressCtrl,
+                            enabled: !cart.isLocked && !creatingOrder,
+                            onTapOutside: (_) => InputFocusGuard.dismiss(),
+                            textAlign: TextAlign.right,
+                            minLines: 2,
+                            maxLines: 3,
+                            decoration: InputDecoration(
+                              labelText: context.tr('cart.delivery_address'),
+                              hintText: 'اكتب العنوان أو حدده من الخريطة',
+                              prefixIcon:
+                                  const Icon(Icons.location_on_outlined),
+                              suffixIcon: cart.isLocked || creatingOrder
                                   ? null
-                                  : () => _createOrder(cart),
-                              child: creatingOrder
-                                  ? SizedBox(
-                                      width: 22,
-                                      height: 22,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: Theme.of(context)
-                                            .colorScheme
-                                            .onSurfaceVariant,
-                                      ),
-                                    )
-                                  : Text(
-                                      context.tr(
-                                        'cart.confirm_order_total',
-                                        args: {
-                                          'total':
-                                              localizedCurrency(context, total),
-                                        },
-                                      ),
+                                  : IconButton(
+                                      onPressed: () =>
+                                          _openLocationPicker(cart),
+                                      icon: const Icon(Icons.map_outlined),
                                     ),
                             ),
-                          if (cart.hasLocation &&
-                              !cart.isLocked &&
-                              !hasPaymentMethod)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 8),
-                              child: Text(
-                                context.tr('cart.select_payment_first'),
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: AppTheme.colorsOf(context).danger,
-                                  fontWeight: FontWeight.w700,
+                          ),
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: houseNumberCtrl,
+                            enabled: !cart.isLocked && !creatingOrder,
+                            onTapOutside: (_) => InputFocusGuard.dismiss(),
+                            textAlign: TextAlign.right,
+                            decoration: const InputDecoration(
+                              labelText: 'رقم العمارة',
+                              hintText: 'مثال: 12',
+                              prefixIcon: Icon(Icons.apartment_outlined),
+                            ),
+                          ),
+                          if (!cart.isLocked) ...[
+                            const SizedBox(height: 12),
+                            Material(
+                              type: MaterialType.transparency,
+                              child: CheckboxListTile(
+                                value: _saveAddressAsDefault,
+                                onChanged: creatingOrder
+                                    ? null
+                                    : (value) {
+                                        setState(
+                                          () => _saveAddressAsDefault =
+                                              value ?? false,
+                                        );
+                                      },
+                                controlAffinity:
+                                    ListTileControlAffinity.leading,
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text(
+                                  'حفظ التعديلات كعنوان افتراضي للحساب',
+                                  textAlign: TextAlign.right,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                subtitle: const Text(
+                                  'اترك الخيار غير محدد لاستخدام العنوان لهذا الطلب فقط.',
+                                  textAlign: TextAlign.right,
                                 ),
                               ),
                             ),
-                          if (cart.isLocked)
-                            ElevatedButton.icon(
-                              onPressed: _openCurrentOrder,
-                              icon: Icon(
-                                activeStatus?.canTrack == true
-                                    ? Icons.navigation_outlined
-                                    : Icons.receipt_long_outlined,
-                              ),
-                              label:
-                                  Text(context.tr('cart.track_current_order')),
+                          ],
+                          if (cart.hasLocation) ...[
+                            const SizedBox(height: 12),
+                            _LocationPreview(
+                              address: cart.deliveryAddress ?? '',
+                              lat: cart.deliveryLat!,
+                              lng: cart.deliveryLng!,
                             ),
+                          ],
                         ],
                       ),
-              ),
-            ),
+                    ),
+                    const SizedBox(height: 16),
+                    _SectionCard(
+                      title: context.tr('cart.payment_section'),
+                      child: Column(
+                        children: [
+                          _PaymentMethodTile(
+                            title: context.tr('cart.payment_cash'),
+                            subtitle: context.tr('cart.payment_cash_subtitle'),
+                            icon: Icons.payments_outlined,
+                            selected: cart.selectedPaymentMethod ==
+                                CartPaymentMethod.cash,
+                            enabled: !cart.isLocked && !creatingOrder,
+                            onTap: () =>
+                                cart.setPaymentMethod(CartPaymentMethod.cash),
+                          ),
+                          const SizedBox(height: 10),
+                          _PaymentMethodTile(
+                            title: context.tr('cart.payment_visa'),
+                            subtitle: context.tr('cart.payment_visa_soon'),
+                            icon: Icons.credit_card_rounded,
+                            selected: false,
+                            enabled: false,
+                            tooltip: context.tr('cart.payment_visa_soon'),
+                            onTap: () {},
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    _SectionCard(
+                      title: context.tr('cart.discount_section'),
+                      child: _DiscountCodeSection(
+                        codeController: discountCodeCtrl,
+                        applying: _applyingDiscount,
+                        locked: cart.isLocked || creatingOrder,
+                        hasAppliedDiscount: pricing.appliedDiscount != null,
+                        feedback: _discountFeedback,
+                        feedbackIsError: _discountFeedbackIsError,
+                        discountTypeLabel: pricing.appliedDiscount == null
+                            ? null
+                            : context.tr(
+                                pricing.appliedDiscount!.type ==
+                                        DiscountType.percentage
+                                    ? 'cart.discount_type_percentage'
+                                    : 'cart.discount_type_fixed',
+                              ),
+                        onApply: () => _applyDiscountCode(cart),
+                        onRemove: () => _clearAppliedDiscount(
+                          clearFeedback: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    _SectionCard(
+                      title: context.tr('cart.price_summary'),
+                      child: Column(
+                        children: [
+                          _PriceRow(
+                            label: context.tr('cart.subtotal'),
+                            value: localizedCurrency(context, subtotal),
+                          ),
+                          const SizedBox(height: 10),
+                          _PriceRow(
+                            label: context.tr('cart.delivery'),
+                            value: localizedCurrency(
+                              context,
+                              pricing.delivery,
+                            ),
+                          ),
+                          if (pricing.appliedDiscount != null) ...[
+                            const SizedBox(height: 10),
+                            _PriceRow(
+                              label: context.tr('cart.discount_before'),
+                              value: localizedCurrency(
+                                context,
+                                pricing.beforeDiscount,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            _PriceRow(
+                              label: context.tr('cart.discount_value'),
+                              value:
+                                  '- ${localizedCurrency(context, pricing.discount)}',
+                              valueColor: AppTheme.colorsOf(context).success,
+                            ),
+                          ],
+                          const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 14),
+                            child: Divider(height: 1),
+                          ),
+                          _PriceRow(
+                            label: pricing.appliedDiscount == null
+                                ? context.tr('cart.total')
+                                : context.tr('cart.discount_final'),
+                            value: localizedCurrency(context, total),
+                            emphasized: true,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    if (!cart.hasLocation && !cart.isLocked)
+                      OutlinedButton.icon(
+                        onPressed: () => _openLocationPicker(cart),
+                        icon: const Icon(Icons.location_on_outlined),
+                        label: Text(context.tr('cart.select_on_map')),
+                      ),
+                    if (cart.hasLocation && !cart.isLocked)
+                      ElevatedButton(
+                        onPressed:
+                            loadingProfile || creatingOrder || !hasPaymentMethod
+                                ? null
+                                : () => _createOrder(cart),
+                        child: creatingOrder
+                            ? SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                                ),
+                              )
+                            : Text(
+                                context.tr(
+                                  'cart.confirm_order_total',
+                                  args: {
+                                    'total': localizedCurrency(context, total),
+                                  },
+                                ),
+                              ),
+                      ),
+                    if (cart.hasLocation && !cart.isLocked && !hasPaymentMethod)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(
+                          context.tr('cart.select_payment_first'),
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: AppTheme.colorsOf(context).danger,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    if (cart.isLocked)
+                      ElevatedButton.icon(
+                        onPressed: _openCurrentOrder,
+                        icon: Icon(
+                          activeStatus?.canTrack == true
+                              ? Icons.navigation_outlined
+                              : Icons.receipt_long_outlined,
+                        ),
+                        label: Text(context.tr('cart.track_current_order')),
+                      ),
+                  ],
+                ),
+        ),
+      ),
     );
   }
 }
@@ -1514,14 +1517,8 @@ class _SectionCard extends StatelessWidget {
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
         color: Theme.of(context).colorScheme.surface,
-        borderRadius: BorderRadius.circular(24),
-        boxShadow: [
-          BoxShadow(
-            color: AppTheme.colorsOf(context).shadow,
-            blurRadius: 18,
-            offset: Offset(0, 10),
-          ),
-        ],
+        borderRadius: BorderRadius.circular(AppDesign.cardRadius),
+        boxShadow: AppDesign.shadows(Theme.of(context).colorScheme.shadow),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.end,

@@ -366,6 +366,10 @@ class CustomerAddressService {
       if (!payload.containsKey(column)) {
         continue;
       }
+      // A successful save must never silently discard a confirmed pin.
+      if ((column == 'lat' || column == 'lng') && payload[column] != null) {
+        continue;
+      }
       if (!message.contains(column.toLowerCase())) {
         continue;
       }

@@ -20,11 +20,14 @@ class LocationService {
   static const int _addressCacheMaxEntries = 80;
   static final Map<String, _AddressCacheEntry> _addressCache =
       <String, _AddressCacheEntry>{};
+  static final Map<String, Future<LocationAddressDetails?>> _addressRequests =
+      <String, Future<LocationAddressDetails?>>{};
 
   static Future<LocationAddressDetails?> getAddressDetails({
     required double lat,
     required double lng,
     required String token,
+    http.Client? client,
   }) async {
     final timer = Stopwatch()..start();
     final cacheKey = _cacheKey(lat, lng);
@@ -38,6 +41,36 @@ class LocationService {
       return cached.details;
     }
 
+    final pending = _addressRequests[cacheKey];
+    if (pending != null) return pending;
+    final request = _fetchAddressDetails(
+      lat: lat,
+      lng: lng,
+      token: token,
+      client: client,
+      cacheKey: cacheKey,
+      now: now,
+      timer: timer,
+    );
+    _addressRequests[cacheKey] = request;
+    try {
+      return await request;
+    } finally {
+      if (identical(_addressRequests[cacheKey], request)) {
+        _addressRequests.remove(cacheKey);
+      }
+    }
+  }
+
+  static Future<LocationAddressDetails?> _fetchAddressDetails({
+    required double lat,
+    required double lng,
+    required String token,
+    required http.Client? client,
+    required String cacheKey,
+    required DateTime now,
+    required Stopwatch timer,
+  }) async {
     try {
       final url =
           "https://api.mapbox.com/geocoding/v5/mapbox.places/$lng,$lat.json"
@@ -45,8 +78,9 @@ class LocationService {
           "&types=address,neighborhood,locality,place"
           "&access_token=$token";
 
-      final res =
-          await http.get(Uri.parse(url)).timeout(const Duration(seconds: 10));
+      final uri = Uri.parse(url);
+      final res = await (client == null ? http.get(uri) : client.get(uri))
+          .timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) {
         debugPrint(
           '[LocationService] phase=get_address_details.http_error '
@@ -72,13 +106,16 @@ class LocationService {
         orElse: () => features[0],
       );
 
-      final street =
+      final placeTypes = (place['place_type'] as List?) ?? const [];
+      final placeText =
           _stringValue(place['text_ar']) ?? _stringValue(place['text']) ?? '';
+      final street = placeTypes.contains('address') ? placeText : '';
       final houseNumber = _stringValue(place['address']) ??
           _stringValue(_propertyValue(place, 'address'));
 
-      var district = '';
-      var city = '';
+      var district = placeTypes.contains('neighborhood') ? placeText : '';
+      var locality = placeTypes.contains('locality') ? placeText : '';
+      var city = placeTypes.contains('place') ? placeText : '';
       var governorate = '';
 
       final context = place['context'] ?? const [];
@@ -91,16 +128,18 @@ class LocationService {
           continue;
         }
 
-        if (id.contains('neighborhood') || id.contains('locality')) {
+        if (id.startsWith('neighborhood.')) {
           district = text;
-        } else if (id.contains('place')) {
+        } else if (id.startsWith('locality.')) {
+          locality = text;
+        } else if (id.startsWith('place.')) {
           city = text;
-        } else if (id.contains('region')) {
+        } else if (id.startsWith('region.')) {
           governorate = text;
         }
       }
 
-      final parts = [street, district, city, governorate]
+      final parts = [street, district, locality, city, governorate]
           .where((value) => value.isNotEmpty)
           .toList(growable: false);
       final fallbackAddress = _stringValue(place['place_name_ar']) ??

@@ -212,6 +212,7 @@ class CartController extends ChangeNotifier {
   bool _disposed = false;
   StreamSubscription<OfflineOrderQueueResult>? _offlineSyncSubscription;
   StreamSubscription<AuthState>? _authSubscription;
+  late final Future<void> ready;
 
   CartController() {
     _offlineSyncSubscription =
@@ -223,7 +224,8 @@ class CartController extends ChangeNotifier {
     _authSubscription = _supabase.auth.onAuthStateChange.listen((event) {
       unawaited(_handleAuthStateChanged(event));
     });
-    unawaited(_restoreState());
+    ready = _restoreState();
+    unawaited(ready);
   }
 
   List<CartItem> get items => _items.values.toList(growable: false);
@@ -253,6 +255,59 @@ class CartController extends ChangeNotifier {
       isCheckoutPending;
 
   int get totalCount => _items.values.fold(0, (sum, item) => sum + item.qty);
+  String get reviewFingerprint => jsonEncode([
+        _supabase.auth.currentUser?.id,
+        _restored,
+        _restaurantId,
+        isLocked,
+        _items.values.map((e) => e.toMap()).toList(),
+        _deliveryLat,
+        _deliveryLng,
+      ]);
+
+  /// One synchronous commit after review. Never unlocks checkout or submits.
+  bool applyReviewedReorder(
+      {required String expectedFingerprint,
+      required String restaurantId,
+      required List<CartItem> lines}) {
+    if (!_restored ||
+        isLocked ||
+        _supabase.auth.currentUser == null ||
+        reviewFingerprint != expectedFingerprint ||
+        lines.isEmpty) {
+      return false;
+    }
+    final next = <String, CartItem>{};
+    for (final line in lines) {
+      if (line.qty < 1 ||
+          line.qty > 99 ||
+          !line.price.isFinite ||
+          line.price < 0) {
+        return false;
+      }
+      final copy = CartItem.fromMap(line.toMap());
+      if (next.containsKey(copy.id)) {
+        next[copy.id]!.qty += copy.qty;
+        next[copy.id]!.note = [next[copy.id]!.note, copy.note]
+            .where((s) => s.isNotEmpty)
+            .toSet()
+            .join('؛ ');
+        if (next[copy.id]!.qty > 99) return false;
+      } else {
+        next[copy.id] = copy;
+      }
+    }
+    _items
+      ..clear()
+      ..addAll(next);
+    _restaurantId = restaurantId;
+    _appliedCouponCode = null;
+    _deliveryCost = 0;
+    _notify();
+    _schedulePersist();
+    return true;
+  }
+
   double get totalPrice => _items.values.fold(
         0,
         (sum, item) => sum + (item.price * item.qty),

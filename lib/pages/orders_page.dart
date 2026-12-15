@@ -1,10 +1,12 @@
 import 'dart:async';
+import '../features/discovery/reorder_button.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/ui/app_motion.dart';
+import '../core/ui/app_loading.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -115,7 +117,7 @@ class _OrdersPageState extends State<OrdersPage> {
     }
 
     if (loadMore) {
-      _loadingMore = true;
+      setState(() => _loadingMore = true);
     }
     try {
       final result = await OrdersService.getCustomerOrders(
@@ -152,18 +154,22 @@ class _OrdersPageState extends State<OrdersPage> {
         _applyOrdersSnapshot(
           _orders,
           isLoading: false,
-          errorMessage: _errorMessage,
+          errorMessage: 'تعذر تحميل المزيد من الطلبات.',
         );
         return;
       }
 
       _applyOrdersSnapshot(
-        const [],
+        _orders,
         isLoading: false,
         errorMessage: 'تعذر تحميل الطلبات حالياً.',
       );
     } finally {
-      _loadingMore = false;
+      if (mounted && _loadingMore) {
+        setState(() => _loadingMore = false);
+      } else {
+        _loadingMore = false;
+      }
     }
   }
 
@@ -456,12 +462,13 @@ class _OrdersPageState extends State<OrdersPage> {
         centerTitle: true,
       ),
       body: AnimatedSwitcher(
+        layoutBuilder: AppShimmer.switcherLayout,
         duration:
             AppMotion.duration(context, const Duration(milliseconds: 220)),
-        child: _loading
-            ? const Center(
+        child: _loading && _orders.isEmpty
+            ? const AppPageSkeleton(
                 key: ValueKey('loading'),
-                child: CircularProgressIndicator(),
+                layout: AppSkeletonLayout.orders,
               )
             : _orders.isEmpty
                 ? _errorMessage != null
@@ -478,52 +485,64 @@ class _OrdersPageState extends State<OrdersPage> {
                 : RefreshIndicator(
                     key: const ValueKey('list'),
                     onRefresh: () => _loadOrders(forceRefresh: true),
-                    child: ListView.builder(
-                      physics: AppTheme.bouncingScrollPhysics,
-                      scrollCacheExtent: const ScrollCacheExtent.pixels(640),
-                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-                      controller: _scrollController,
-                      itemCount: _orders.length + (_hasMoreOrders ? 1 : 0),
-                      itemBuilder: (context, index) {
-                        if (index == _orders.length) {
-                          return const Padding(
-                            padding: EdgeInsets.all(16),
-                            child: Center(child: CircularProgressIndicator()),
-                          );
-                        }
-                        final order = _orders[index];
-                        final duration = Duration(
-                          milliseconds: 220 + math.min(index * 12, 60),
-                        );
-
-                        return TweenAnimationBuilder<double>(
-                          key: ValueKey(
-                            'order-${OrdersService.idOf(order)}',
-                          ),
-                          tween: Tween(begin: 0, end: 1),
-                          duration: AppMotion.duration(context, duration),
-                          curve: Curves.easeOutCubic,
-                          builder: (context, value, child) {
-                            return Opacity(
-                              opacity: value,
-                              child: Transform.translate(
-                                offset: Offset(0, (1 - value) * 22),
-                                child: child,
-                              ),
+                    child: Column(children: [
+                      if (_errorMessage != null)
+                        AppLoadError(
+                            message: _errorMessage!,
+                            onRetry: () => _loadOrders(forceRefresh: true)),
+                      Expanded(
+                          child: ListView.builder(
+                        physics: AppTheme.bouncingScrollPhysics,
+                        scrollCacheExtent: const ScrollCacheExtent.pixels(640),
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+                        controller: _scrollController,
+                        itemCount: _orders.length + (_hasMoreOrders ? 1 : 0),
+                        itemBuilder: (context, index) {
+                          if (index == _orders.length) {
+                            if (!_loadingMore) {
+                              return const SizedBox(height: 40);
+                            }
+                            return const Padding(
+                              padding: EdgeInsets.all(16),
+                              child: AppShimmer(
+                                  child:
+                                      AppSkeletonBlock(height: 80, radius: 20)),
                             );
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.only(bottom: 14),
-                            child: RepaintBoundary(
-                              child: _OrderCard(
-                                order: order,
-                                onTap: () => unawaited(_openOrder(order)),
+                          }
+                          final order = _orders[index];
+                          final duration = Duration(
+                            milliseconds: 220 + math.min(index * 12, 60),
+                          );
+
+                          return TweenAnimationBuilder<double>(
+                            key: ValueKey(
+                              'order-${OrdersService.idOf(order)}',
+                            ),
+                            tween: Tween(begin: 0, end: 1),
+                            duration: AppMotion.duration(context, duration),
+                            curve: Curves.easeOutCubic,
+                            builder: (context, value, child) {
+                              return Opacity(
+                                opacity: value,
+                                child: Transform.translate(
+                                  offset: Offset(0, (1 - value) * 22),
+                                  child: child,
+                                ),
+                              );
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.only(bottom: 14),
+                              child: RepaintBoundary(
+                                child: _OrderCard(
+                                  order: order,
+                                  onTap: () => unawaited(_openOrder(order)),
+                                ),
                               ),
                             ),
-                          ),
-                        );
-                      },
-                    ),
+                          );
+                        },
+                      )),
+                    ]),
                   ),
       ),
     );
@@ -545,7 +564,6 @@ class _OrderCard extends StatelessWidget {
     final total = OrdersService.totalPriceOf(order);
     final createdAt = OrdersService.createdAtOf(order);
     final receipt = OrdersService.receiptNumberOf(order);
-    final orderId = OrdersService.shortIdOf(order);
     final restaurantName = OrdersService.restaurantNameOf(order);
 
     return ScaleOnTap(
@@ -565,7 +583,7 @@ class _OrderCard extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
                       Text(
-                        'طلب #$orderId',
+                        'طلب #$receipt',
                         textAlign: TextAlign.right,
                         style: const TextStyle(
                           fontSize: 16,
@@ -637,6 +655,11 @@ class _OrderCard extends StatelessWidget {
               label: 'تاريخ الطلب',
               value: formatOrderDate(createdAt),
             ),
+            if (statusInfo.isTerminal)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: ReorderButton(orderId: OrdersService.idOf(order)),
+              ),
           ],
         ),
       ),

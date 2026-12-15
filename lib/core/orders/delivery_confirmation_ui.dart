@@ -18,7 +18,7 @@ String deliveryConfirmationStateKey(Map<String, dynamic> order) {
   ].join(':');
 }
 
-Future<void> showDeliveryConfirmationDialog({
+Future<bool?> showDeliveryConfirmationDialog({
   required BuildContext context,
   required Map<String, dynamic> order,
   required Future<void> Function() onConfirm,
@@ -29,7 +29,7 @@ Future<void> showDeliveryConfirmationDialog({
     'Delivery Confirmation Dialog Opened order=$orderId',
   );
 
-  return showModalBottomSheet<void>(
+  return showModalBottomSheet<bool>(
     context: context,
     sheetAnimationStyle: AppMotion.overlayStyle(context),
     isDismissible: false,
@@ -304,6 +304,12 @@ class _DeliveryConfirmationSheetState
                       },
                 icon: const Icon(Icons.phone_outlined),
                 label: const Text('📞 الاتصال بالسائق'),
+              ),
+              TextButton(
+                onPressed: _submitting || _waitingForRealtime
+                    ? null
+                    : () => Navigator.of(context).pop(true),
+                child: const Text('الإبلاغ عن مشكلة في التسليم'),
               ),
             ],
           ],

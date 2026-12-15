@@ -12,9 +12,13 @@ class LocalReferenceCache {
   final Map<String, Future<List<Map<String, dynamic>>>> _refreshes = {};
   final Map<String, int> _versions = {};
   Future<void> _writes = Future.value();
+  Future<void>? _clearing;
   int hits = 0, networkReads = 0, joinedReads = 0;
   static const maxEntries = 24;
   static const maxEntryBytes = 128 * 1024;
+  static const displayOnlyKey = '_cache_display_only';
+  List<Map<String, dynamic>> _displayOnly(List<Map<String, dynamic>> rows) =>
+      _copy(rows).map((row) => {...row, displayOnlyKey: true}).toList();
 
   String _key(String scope, String key) =>
       'reference_v1:$namespace:${jsonEncode([scope, key])}';
@@ -30,9 +34,12 @@ class LocalReferenceCache {
     required Future<List<Map<String, dynamic>>> Function() load,
     required bool Function() isCurrent,
     bool forceRefresh = false,
+    bool allowStaleOnError = false,
   }) async {
     if (!isCurrent()) throw StateError('Cache scope changed');
+    if (_clearing != null) await _clearing;
     final storageKey = _key(scope, key);
+    final stale = allowStaleOnError ? await peek(scope: scope, key: key) : null;
     // Explicit refresh invalidates before joining, so pre-mutation work cannot
     // satisfy a post-mutation read. Ordinary concurrent reads share one request.
     if (forceRefresh) {
@@ -45,8 +52,18 @@ class LocalReferenceCache {
       }
       final refresh = () async {
         await invalidate(scope, key);
-        return read(
-            scope: scope, key: key, ttl: ttl, load: load, isCurrent: isCurrent);
+        try {
+          return await read(
+              scope: scope,
+              key: key,
+              ttl: ttl,
+              load: load,
+              isCurrent: isCurrent,
+              allowStaleOnError: allowStaleOnError);
+        } catch (_) {
+          if (isCurrent() && stale != null) return _displayOnly(stale);
+          rethrow;
+        }
       }();
       _refreshes[storageKey] = refresh;
       try {
@@ -88,7 +105,15 @@ class LocalReferenceCache {
       }
       if (!valid()) throw StateError('Cache read superseded');
       networkReads++;
-      final rows = await load();
+      List<Map<String, dynamic>> rows;
+      try {
+        rows = await load();
+      } catch (_) {
+        if (allowStaleOnError && stale != null && valid()) {
+          return _displayOnly(stale);
+        }
+        rethrow;
+      }
       if (!valid()) throw StateError('Cache read superseded');
       final encoded =
           jsonEncode({'at': _clock().millisecondsSinceEpoch, 'rows': rows});
@@ -128,6 +153,23 @@ class LocalReferenceCache {
     }
   }
 
+  /// Display-only fallback; never authorizes checkout or a mutation.
+  Future<List<Map<String, dynamic>>?> peek(
+      {required String scope,
+      required String key,
+      Duration maxAge = const Duration(days: 7)}) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final entry = jsonDecode(prefs.getString(_key(scope, key))!) as Map;
+      final age = _clock().millisecondsSinceEpoch - (entry['at'] as int);
+      return age >= 0 && age <= maxAge.inMilliseconds
+          ? _copy(entry['rows'])
+          : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _write(Future<void> Function() action) {
     _writes = _writes.then((_) async {
       try {
@@ -144,5 +186,21 @@ class LocalReferenceCache {
     _refreshes.remove(storageKey);
     return _write(
         () async => (await SharedPreferences.getInstance()).remove(storageKey));
+  }
+
+  Future<void> invalidateAll() {
+    for (final key in {..._pending.keys, ..._versions.keys}) {
+      _versions[key] = (_versions[key] ?? 0) + 1;
+    }
+    _pending.clear();
+    _refreshes.clear();
+    return _clearing = _write(() async {
+      final prefs = await SharedPreferences.getInstance();
+      for (final key in prefs
+          .getKeys()
+          .where((k) => k.startsWith('reference_v1:$namespace:'))) {
+        await prefs.remove(key);
+      }
+    });
   }
 }

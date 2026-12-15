@@ -13,7 +13,7 @@ import '../core/auth/auth_navigation_guard.dart';
 import '../core/localization/app_localizations.dart';
 import '../core/localization/locale_controller.dart';
 import '../core/location/location_access_controller.dart';
-import '../core/realtime/realtime_channel_controller.dart';
+import '../core/navigation/customer_web_router.dart';
 import '../core/services/error_logger.dart';
 import '../core/theme/app_theme.dart';
 import '../core/theme/theme_controller.dart';
@@ -23,9 +23,11 @@ import '../core/ui/responsive.dart';
 import '../pages/app_content_page.dart';
 import '../pages/auth/widgets/profile_page.dart';
 import '../services/app_content_service.dart';
+import '../services/installed_app_version.dart';
 import '../services/notifications/app_notification_service.dart';
 import '../services/profile_service.dart';
 import '../services/restaurant_feed_utils.dart';
+import '../services/customer_restaurant_realtime_service.dart';
 import '../services/restaurants_service.dart';
 import '../services/session_manager.dart';
 import '../widgets/location_permission_state_view.dart';
@@ -35,6 +37,9 @@ import '../widgets/restaurants_grid_section.dart';
 import 'auth/login_page.dart';
 import 'orders_page.dart';
 import 'restaurant_menu_page.dart';
+import '../features/discovery/discovery_pages.dart';
+import '../features/discovery/discovery_scope.dart';
+import '../features/discovery/inbox_page.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -45,7 +50,6 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final SupabaseClient _client = Supabase.instance.client;
-  late final RealtimeChannelController _restaurantsChannelController;
   late final ValueNotifier<_HomeUiState> _uiState =
       ValueNotifier<_HomeUiState>(const _HomeUiState.initial());
   late final ValueNotifier<_LocationUiState> _locationUiState =
@@ -67,18 +71,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
 
-    _restaurantsChannelController = RealtimeChannelController(
-      client: _client,
-      topicPrefix: 'home-restaurants-${identityHashCode(this)}',
-      onSubscribed: (didReconnect) async {
-        if (didReconnect) {
-          _scheduleRestaurantsRefresh();
-        }
-      },
-    );
-
     unawaited(_init());
-    _listenToRestaurants();
+    CustomerRestaurantRealtimeService.instance
+        .addListener(_scheduleRestaurantsRefresh);
     _searchController.addListener(_handleSearchChanged);
   }
 
@@ -91,7 +86,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _uiState.dispose();
     _locationUiState.dispose();
     _restaurantsRefreshDebounce?.cancel();
-    unawaited(_restaurantsChannelController.dispose());
+    unawaited(CustomerRestaurantRealtimeService.instance
+        .removeListener(_scheduleRestaurantsRefresh));
     super.dispose();
   }
 
@@ -149,77 +145,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } finally {
       _updateLocationUiState(_locationState.copyWith(actionLoading: false));
     }
-  }
-
-  void _listenToRestaurants() {
-    _restaurantsChannelController.subscribe((client, channelName) {
-      return client
-          .channel(channelName)
-          .onPostgresChanges(
-            event: PostgresChangeEvent.insert,
-            schema: 'public',
-            table: 'managers',
-            callback: _handleRestaurantInsert,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.update,
-            schema: 'public',
-            table: 'managers',
-            callback: _handleRestaurantUpdate,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.delete,
-            schema: 'public',
-            table: 'managers',
-            callback: _handleRestaurantDelete,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.insert,
-            schema: 'public',
-            table: 'restaurant_locations',
-            callback: _handleRestaurantLocationMutation,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.update,
-            schema: 'public',
-            table: 'restaurant_locations',
-            callback: _handleRestaurantLocationMutation,
-          )
-          .onPostgresChanges(
-            event: PostgresChangeEvent.delete,
-            schema: 'public',
-            table: 'restaurant_locations',
-            callback: _handleRestaurantLocationMutation,
-          );
-    });
-  }
-
-  void _handleRestaurantInsert(PostgresChangePayload _) {
-    RestaurantsService.invalidateListCaches();
-    _scheduleRestaurantsRefresh();
-  }
-
-  void _handleRestaurantUpdate(PostgresChangePayload _) {
-    RestaurantsService.invalidateListCaches();
-    _scheduleRestaurantsRefresh();
-  }
-
-  void _handleRestaurantLocationMutation(PostgresChangePayload _) {
-    RestaurantsService.invalidateListCaches();
-    _scheduleRestaurantsRefresh();
-  }
-
-  void _handleRestaurantDelete(PostgresChangePayload payload) {
-    RestaurantsService.invalidateListCaches();
-    final restaurantId = RestaurantFeedUtils.realtimeRestaurantIdOf(
-      payload.oldRecord,
-    );
-    if (restaurantId.isEmpty) {
-      _scheduleRestaurantsRefresh();
-      return;
-    }
-    _removeRestaurantRealtime(restaurantId);
-    _scheduleRestaurantsRefresh();
   }
 
   void _scheduleRestaurantsRefresh() {
@@ -360,24 +285,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         loading: isLoading,
         hasError: hasLoadError,
       ),
-    );
-  }
-
-  void _removeRestaurantRealtime(String restaurantId) {
-    final currentShops = _state.shops;
-    final nextRestaurants = currentShops
-        .where(
-            (item) => RestaurantsService.restaurantIdOf(item) != restaurantId)
-        .toList(growable: false);
-
-    if (nextRestaurants.length == currentShops.length) {
-      return;
-    }
-
-    _applyRestaurantsSnapshot(
-      nextRestaurants,
-      isLoading: false,
-      hasLoadError: false,
     );
   }
 
@@ -585,6 +492,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           return ValueListenableBuilder<_HomeUiState>(
             valueListenable: _uiState,
             builder: (context, state, __) {
+              final discovery = DiscoveryScope.maybeOf(context);
+              if (discovery != null) {
+                discovery.feed = state.shops;
+                discovery.lat = userLat;
+                discovery.lng = userLng;
+              }
               return GestureDetector(
                 behavior: HitTestBehavior.translucent,
                 onTap: _dismissActiveInput,
@@ -609,7 +522,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         ),
                       ),
                       SizedBox(height: searchGap),
-                      _SearchBar(controller: _searchController),
+                      _SearchBar(
+                          controller: _searchController,
+                          onTap: () {
+                            if (!CustomerWebRouter.open(
+                                context, CustomerRoute.search)) {
+                              Navigator.of(context).push(
+                                AppTheme.platformPageRoute(
+                                  builder: (_) => const CatalogSearchPage(),
+                                ),
+                              );
+                            }
+                          }),
                       SizedBox(height: listGap),
                       Expanded(
                         child: RestaurantsGridSection(
@@ -660,9 +584,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
 
     if (state.status == LocationAccessStatus.checking) {
-      return const Center(
-        child: CircularProgressIndicator(),
-      );
+      if (_state.shops.isNotEmpty) return null;
+      return const RestaurantFeedLoading();
     }
 
     switch (state.status) {
@@ -1551,8 +1474,7 @@ class _MainDrawerState extends State<HomeMainDrawer> {
   bool _profileLoading = true;
   bool _signingOut = false;
   bool _drawerVisible = kIsWeb;
-  Locale? _contentLocale;
-  Future<AppContentEntry>? _appVersionFuture;
+  late final Future<String?> _appVersionFuture = loadInstalledAppVersion();
 
   @override
   void initState() {
@@ -1578,19 +1500,6 @@ class _MainDrawerState extends State<HomeMainDrawer> {
           setState(() => _drawerVisible = true);
         }
       });
-    }
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final locale = Localizations.localeOf(context);
-    if (_contentLocale != locale || _appVersionFuture == null) {
-      _contentLocale = locale;
-      _appVersionFuture = AppContentService.fetchEntry(
-        section: AppContentSection.appSettings,
-        locale: locale,
-      );
     }
   }
 
@@ -1643,6 +1552,7 @@ class _MainDrawerState extends State<HomeMainDrawer> {
       return;
     }
     Navigator.pop(context);
+    if (CustomerWebRouter.open(context, CustomerRoute.login)) return;
 
     await Navigator.push(
       context,
@@ -1653,12 +1563,13 @@ class _MainDrawerState extends State<HomeMainDrawer> {
     await _loadCustomerProfile();
   }
 
-  Future<void> _openDrawerPage(Widget page) async {
+  Future<void> _openDrawerPage(CustomerRoute route, Widget page) async {
     await InputFocusGuard.prepareForUiTransition(context: context);
     if (!mounted) {
       return;
     }
     Navigator.pop(context);
+    if (CustomerWebRouter.open(context, route)) return;
 
     await Navigator.push(
       context,
@@ -1710,6 +1621,13 @@ class _MainDrawerState extends State<HomeMainDrawer> {
       return;
     }
     Navigator.pop(context);
+    final route = switch (section) {
+      AppContentSection.supportSettings => CustomerRoute.support,
+      AppContentSection.privacyPolicy => CustomerRoute.privacy,
+      AppContentSection.securityPolicy => CustomerRoute.security,
+      AppContentSection.appSettings => null,
+    };
+    if (route != null && CustomerWebRouter.open(context, route)) return;
 
     await Navigator.push(
       context,
@@ -1867,13 +1785,25 @@ class _MainDrawerState extends State<HomeMainDrawer> {
             _DrawerTile(
               icon: Icons.person_outline,
               title: context.tr('home.profile'),
-              onTap: () => unawaited(_openDrawerPage(const ProfilePage())),
+              onTap: () => unawaited(
+                  _openDrawerPage(CustomerRoute.profile, const ProfilePage())),
             ),
             _DrawerTile(
               icon: Icons.receipt_long,
               title: context.tr('home.orders'),
-              onTap: () => unawaited(_openDrawerPage(const OrdersPage())),
+              onTap: () => unawaited(
+                  _openDrawerPage(CustomerRoute.orders, const OrdersPage())),
             ),
+            _DrawerTile(
+                icon: Icons.favorite_border_rounded,
+                title: 'المفضلة',
+                onTap: () => unawaited(_openDrawerPage(
+                    CustomerRoute.favorites, const FavoritesPage()))),
+            _DrawerTile(
+                icon: Icons.notifications_none_rounded,
+                title: 'الإشعارات',
+                onTap: () => unawaited(_openDrawerPage(
+                    CustomerRoute.notifications, const InboxPage()))),
           ],
           const Divider(height: 22),
           _DrawerTile(
@@ -1911,14 +1841,14 @@ class _MainDrawerState extends State<HomeMainDrawer> {
               ),
             ),
           ),
-          FutureBuilder<AppContentEntry>(
+          FutureBuilder<String?>(
             future: _appVersionFuture,
             builder: (context, snapshot) {
-              final versionLabel = (snapshot.data?.content ?? 'v1.0.0').trim();
               return _DrawerTile(
                 icon: Icons.info_outline_rounded,
                 title: context.tr('drawer.version'),
-                subtitle: versionLabel.isEmpty ? 'v1.0.0' : versionLabel,
+                subtitle:
+                    snapshot.data ?? context.tr('drawer.version_unavailable'),
                 onTap: () => unawaited(
                   _openContentPage(
                     section: AppContentSection.appSettings,
@@ -1970,9 +1900,10 @@ class _MainDrawerState extends State<HomeMainDrawer> {
 }
 
 class _SearchBar extends StatelessWidget {
-  const _SearchBar({required this.controller});
+  const _SearchBar({required this.controller, required this.onTap});
 
   final TextEditingController controller;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -2002,6 +1933,8 @@ class _SearchBar extends StatelessWidget {
           ),
           child: TextField(
             controller: controller,
+            readOnly: true,
+            onTap: onTap,
             textInputAction: TextInputAction.search,
             onTapOutside: (_) => InputFocusGuard.dismiss(),
             scrollPadding: EdgeInsets.only(
@@ -2014,7 +1947,9 @@ class _SearchBar extends StatelessWidget {
               fontSize: compact ? 14.5 : 15.5,
             ),
             decoration: InputDecoration(
-              hintText: context.tr('common.search_restaurant_hint'),
+              hintText: Localizations.localeOf(context).languageCode == 'ar'
+                  ? 'ابحث عن مطعم، صنف أو تصنيف'
+                  : 'Search restaurants, dishes or categories',
               hintStyle: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
                 fontWeight: FontWeight.w600,
