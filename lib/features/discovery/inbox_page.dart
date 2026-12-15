@@ -1,3 +1,4 @@
+import 'package:restaurant_customer/core/navigation/customer_web_router.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../core/theme/app_theme.dart';
@@ -69,6 +70,14 @@ class _InboxPageState extends State<InboxPage> with WidgetsBindingObserver {
       if (!mounted || session.inbox.userId != user) return;
       if (order == null || order['customer_id'] != user) {
         throw StateError('Order unavailable');
+      }
+      if (CustomerWebRouter.open(
+          context,
+          shouldOpenTrackingPageForOrderStatus(order['status']?.toString())
+              ? CustomerRoute.tracking
+              : CustomerRoute.order,
+          id: entry.orderId)) {
+        return;
       }
       await Navigator.of(context).push(AppTheme.platformPageRoute(
           builder: (_) =>

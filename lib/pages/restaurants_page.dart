@@ -1,3 +1,4 @@
+import 'package:restaurant_customer/core/navigation/customer_web_router.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -302,6 +303,9 @@ class _RestaurantsPageState extends State<RestaurantsPage>
       return;
     }
 
+    if (CustomerWebRouter.open(context, CustomerRoute.menu, id: restaurantId)) {
+      return;
+    }
     Navigator.push(
       context,
       AppTheme.platformPageRoute(

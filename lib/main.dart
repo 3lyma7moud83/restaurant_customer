@@ -19,6 +19,14 @@ import 'core/theme/theme_controller.dart';
 import 'core/ui/web_startup_splash.dart';
 import 'core/ui/app_motion.dart';
 import 'cart/cart_provider.dart';
+import 'cart/cart_page.dart';
+import 'pages/restaurant_menu_page.dart';
+import 'pages/order_details_page.dart';
+import 'pages/order_tracking_page.dart';
+import 'pages/order_chat_page.dart';
+import 'pages/delivery_issue_page.dart';
+import 'services/restaurants_service.dart';
+import 'services/orders_service.dart';
 import 'pages/home_page.dart';
 import 'pages/app_content_page.dart';
 import 'pages/auth/login_page.dart';
@@ -230,7 +238,7 @@ CustomerRouteSession? _routeSession(Session? session) {
   );
 }
 
-Widget _webPage(CustomerRoute route) => switch (route) {
+Widget _webPage(CustomerLocation location) => switch (location.route) {
       CustomerRoute.home => const HomePage(),
       CustomerRoute.login => const LoginPage(managedNavigation: true),
       CustomerRoute.restaurants => const RestaurantsPage(),
@@ -251,8 +259,78 @@ Widget _webPage(CustomerRoute route) => switch (route) {
           AppContentSection.securityPolicy,
           'drawer.security',
         ),
+      CustomerRoute.menu ||
+      CustomerRoute.product ||
+      CustomerRoute.category =>
+        _RouteResource(
+          load: () => _loadRestaurantRoute(location),
+          page: (row) {
+            final manager = RestaurantsService.managerIdOf(row);
+            if (manager.isEmpty ||
+                RestaurantsService.restaurantIdOf(row) != location.id) {
+              return const _UnknownPage();
+            }
+            return RestaurantMenuPage(
+              managerId: manager,
+              restaurantId: location.id!,
+              restaurantName: RestaurantsService.restaurantNameOf(row),
+              initialItemId: location.route == CustomerRoute.product
+                  ? location.child
+                  : null,
+              initialCategoryId: row['_routeCategory'] as String?,
+            );
+          },
+        ),
+      CustomerRoute.cart => Builder(
+          builder: (context) => CartPage(
+              restaurantId: CartProvider.read(context).restaurantId ?? '')),
+      CustomerRoute.order ||
+      CustomerRoute.tracking ||
+      CustomerRoute.chat ||
+      CustomerRoute.issue =>
+        _RouteResource(
+          load: () =>
+              OrdersService.getOrderById(location.id!, forceRefresh: true),
+          page: (row) {
+            final owner = Supabase.instance.client.auth.currentUser?.id;
+            if (owner == null || row['customer_id'] != owner) {
+              return const _UnknownPage();
+            }
+            return switch (location.route) {
+              CustomerRoute.tracking =>
+                OrderTrackingPage(orderId: location.id!),
+              CustomerRoute.chat => OrderChatPage(orderId: location.id!),
+              CustomerRoute.issue => const {
+                  'awaiting_customer_confirmation',
+                  'customer_waiting_confirmation'
+                }.contains(row['status'])
+                    ? DeliveryIssuePage(order: row)
+                    : const _UnknownPage(),
+              _ => OrderDetailsPage(orderId: location.id!),
+            };
+          },
+        ),
       CustomerRoute.notFound => const _UnknownPage(),
     };
+
+Future<Map<String, dynamic>?> _loadRestaurantRoute(
+    CustomerLocation location) async {
+  final id = location.id!;
+  final restaurant = await RestaurantsService.getRestaurantDetails(id);
+  if (location.child == null) return restaurant;
+  final item = location.route == CustomerRoute.product;
+  final selected = await Supabase.instance.client
+      .from(item ? 'items' : 'categories')
+      .select(item ? 'category_id' : 'id')
+      .eq(item ? 'restaurant_id' : 'manager_id',
+          item ? id : RestaurantsService.managerIdOf(restaurant))
+      .eq('id', location.child!)
+      .maybeSingle();
+  final category = selected?[item ? 'category_id' : 'id'];
+  return category is String
+      ? {...restaurant, '_routeCategory': category}
+      : null;
+}
 
 Widget _webContent(AppContentSection section, String titleKey) => Builder(
       builder: (context) => AppContentPage(
@@ -260,6 +338,33 @@ Widget _webContent(AppContentSection section, String titleKey) => Builder(
         fallbackTitle: context.tr(titleKey),
       ),
     );
+
+class _RouteResource extends StatefulWidget {
+  const _RouteResource({required this.load, required this.page});
+
+  final Future<Map<String, dynamic>?> Function() load;
+  final Widget Function(Map<String, dynamic>) page;
+
+  @override
+  State<_RouteResource> createState() => _RouteResourceState();
+}
+
+class _RouteResourceState extends State<_RouteResource> {
+  late final Future<Map<String, dynamic>?> _resource = widget.load();
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(
+        future: _resource,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Scaffold(
+                body: Center(child: CircularProgressIndicator()));
+          }
+          final row = snapshot.data;
+          return row == null ? const _UnknownPage() : widget.page(row);
+        },
+      );
+}
 
 class _UnknownPage extends StatelessWidget {
   const _UnknownPage();

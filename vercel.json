@@ -1,5 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {
+    "deploymentEnabled": {
+      "release/customer-2.0.1": false
+    }
+  },
   "buildCommand": "bash scripts/build.sh",
   "outputDirectory": "build/web",
   "rewrites": [

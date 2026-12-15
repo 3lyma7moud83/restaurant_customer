@@ -1,3 +1,4 @@
+import 'package:restaurant_customer/core/navigation/customer_web_router.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -611,6 +612,9 @@ class _CartPageState extends State<CartPage> {
         return;
       }
 
+      if (CustomerWebRouter.open(context, CustomerRoute.order, id: orderId)) {
+        return;
+      }
       Navigator.pushReplacement(
         context,
         AppTheme.platformPageRoute(
@@ -691,7 +695,6 @@ class _CartPageState extends State<CartPage> {
         lat: cart.deliveryLat,
         lng: cart.deliveryLng,
       );
-
     } catch (error, stack) {
       await ErrorLogger.logError(
         module: 'cart_page.saveDefaultAddressIfRequested',
@@ -714,6 +717,14 @@ class _CartPageState extends State<CartPage> {
       return;
     }
 
+    if (CustomerWebRouter.open(
+        context,
+        shouldOpenTrackingPageForOrderStatus(order?['status']?.toString())
+            ? CustomerRoute.tracking
+            : CustomerRoute.order,
+        id: orderId)) {
+      return;
+    }
     final route = AppTheme.platformPageRoute<void>(
       motion: AppRouteMotion.detail,
       builder: (_) => shouldOpenTrackingPageForOrderStatus(

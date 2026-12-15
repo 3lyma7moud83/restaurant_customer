@@ -1,3 +1,4 @@
+import 'package:restaurant_customer/core/navigation/customer_web_router.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -580,6 +581,10 @@ class _OrderDetailsPageState extends State<OrderDetailsPage> {
       _deliveryConfirmationDialogOpen = false;
     }
     if (reportIssue == true && mounted) {
+      if (CustomerWebRouter.open(context, CustomerRoute.issue,
+          id: OrdersService.idOf(order))) {
+        return;
+      }
       await Navigator.of(context).push<bool>(
         AppTheme.platformPageRoute(
             builder: (_) => DeliveryIssuePage(order: order)),
@@ -644,6 +649,10 @@ class _OrderDetailsPageState extends State<OrderDetailsPage> {
   Future<void> _openTrackingPage() async {
     await InputFocusGuard.prepareForUiTransition(context: context);
     if (!mounted) {
+      return;
+    }
+    if (CustomerWebRouter.open(context, CustomerRoute.tracking,
+        id: widget.orderId)) {
       return;
     }
     Navigator.push(

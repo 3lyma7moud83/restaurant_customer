@@ -1,3 +1,4 @@
+import 'package:restaurant_customer/core/navigation/customer_web_router.dart';
 import 'package:flutter/material.dart';
 import '../../cart/cart_page.dart';
 import '../../cart/cart_provider.dart';
@@ -90,6 +91,9 @@ class _ReorderButtonState extends State<ReorderButton> {
           restaurantId: plan.restaurantId,
           lines: plan.lines)) {
         throw StateError('تغيرت السلة أثناء المراجعة. أعد المحاولة.');
+      }
+      if (CustomerWebRouter.open(context, CustomerRoute.cart)) {
+        return;
       }
       await Navigator.of(context).push(AppTheme.platformPageRoute(
           motion: AppRouteMotion.checkout,

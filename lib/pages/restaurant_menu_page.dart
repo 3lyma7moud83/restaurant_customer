@@ -1,3 +1,4 @@
+import 'package:restaurant_customer/core/navigation/customer_web_router.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -413,6 +414,9 @@ class _RestaurantMenuPageState extends State<RestaurantMenuPage> {
       return;
     }
 
+    if (CustomerWebRouter.open(context, CustomerRoute.cart)) {
+      return;
+    }
     await Navigator.push(
       context,
       AppTheme.platformPageRoute(

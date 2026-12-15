@@ -2497,6 +2497,11 @@ class AppNotificationService with WidgetsBindingObserver {
         if (!canNavigate()) {
           return;
         }
+        if (navigator.mounted &&
+            CustomerWebRouter.open(navigator.context, CustomerRoute.tracking,
+                id: orderId)) {
+          return;
+        }
         await navigator.push(
           AppTheme.platformPageRoute<void>(
             builder: (_) => OrderTrackingPage(orderId: orderId),
@@ -2512,6 +2517,11 @@ class AppNotificationService with WidgetsBindingObserver {
         );
         await InputFocusGuard.prepareForUiTransition();
         if (!canNavigate()) {
+          return;
+        }
+        if (navigator.mounted &&
+            CustomerWebRouter.open(navigator.context, CustomerRoute.order,
+                id: orderId)) {
           return;
         }
         await navigator.push(
@@ -2532,6 +2542,11 @@ class AppNotificationService with WidgetsBindingObserver {
         );
         await InputFocusGuard.prepareForUiTransition();
         if (!canNavigate()) {
+          return;
+        }
+        if (navigator.mounted &&
+            CustomerWebRouter.open(navigator.context, CustomerRoute.chat,
+                id: orderId)) {
           return;
         }
         await navigator.push(
@@ -2559,6 +2574,11 @@ class AppNotificationService with WidgetsBindingObserver {
           );
           await InputFocusGuard.prepareForUiTransition();
           if (!canNavigate()) {
+            return;
+          }
+          if (navigator.mounted &&
+              CustomerWebRouter.open(navigator.context, CustomerRoute.tracking,
+                  id: targetOrderId)) {
             return;
           }
           await navigator.push(
@@ -2591,6 +2611,11 @@ class AppNotificationService with WidgetsBindingObserver {
           );
           await InputFocusGuard.prepareForUiTransition();
           if (!canNavigate()) {
+            return;
+          }
+          if (navigator.mounted &&
+              CustomerWebRouter.open(navigator.context, CustomerRoute.tracking,
+                  id: orderId)) {
             return;
           }
           await navigator.push(

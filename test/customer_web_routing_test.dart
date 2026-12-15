@@ -8,7 +8,11 @@ void main() {
   test('route parser restores only allowlisted paths without credentials',
       () async {
     const parser = CustomerRouteParser();
-    for (final route in CustomerRoute.values) {
+    for (final definition in CustomerRoute.values) {
+      const id = 'c9b85682-655b-42bf-be30-f27b8bc0b691';
+      final route = CustomerRouteParser.match(
+          Uri.parse(definition.path.replaceAll(RegExp(r':[a-z]+'), id)));
+      expect(route.route, definition);
       final supplied = RouteInformation(
         uri:
             Uri.parse('${route.path}?access_token=unused#refresh_token=unused'),
@@ -20,8 +24,24 @@ void main() {
       await parser.parseRouteInformation(
         RouteInformation(uri: Uri.parse('/unregistered')),
       ),
-      CustomerRoute.notFound,
+      customerLocation(CustomerRoute.notFound),
     );
+  });
+
+  testWidgets('protected entity link retains its identifier through login',
+      (tester) async {
+    const path = '/orders/c9b85682-655b-42bf-be30-f27b8bc0b691/tracking';
+    final harness = _RoutingHarness(path, validation: Future.value(_firstUser));
+    addTearDown(harness.dispose);
+    await tester.pumpWidget(harness.app);
+    await tester.pumpAndSettle();
+    expect(find.text('/login'), findsOneWidget);
+    expect(harness.router.currentConfiguration.path, path);
+    harness.sessions.add(_firstUser);
+    await tester.pumpAndSettle();
+    expect(find.text(path), findsOneWidget);
+    await harness.visit(tester, '/orders/not-a-uuid/tracking');
+    expect(find.text('/not-found'), findsOneWidget);
   });
 
   testWidgets('guest direct link survives login, logout and browser navigation',
@@ -33,7 +53,8 @@ void main() {
     expect(find.text('/login'), findsOneWidget);
     expect(find.text('/orders', skipOffstage: false), findsNothing);
     expect(harness.sessionReady, 0);
-    expect(harness.router.currentConfiguration, CustomerRoute.orders);
+    expect(harness.router.currentConfiguration,
+        customerLocation(CustomerRoute.orders));
 
     final validation = Completer<CustomerRouteSession?>();
     harness.validation = validation.future;
@@ -57,7 +78,8 @@ void main() {
     expect(find.text('/orders', skipOffstage: false), findsNothing);
     await harness.visit(tester, '/notifications');
     expect(find.text('/login'), findsOneWidget);
-    expect(harness.router.currentConfiguration, CustomerRoute.notifications);
+    expect(harness.router.currentConfiguration,
+        customerLocation(CustomerRoute.notifications));
 
     await harness.visit(tester, '/does-not-exist');
     expect(find.text('/not-found'), findsOneWidget);
@@ -74,7 +96,8 @@ void main() {
     validation.complete(_firstUser);
     await tester.pumpAndSettle();
     expect(find.text('/favorites'), findsOneWidget);
-    expect(harness.router.currentConfiguration, CustomerRoute.favorites);
+    expect(harness.router.currentConfiguration,
+        customerLocation(CustomerRoute.favorites));
   });
 
   testWidgets(
@@ -109,7 +132,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('/orders'), findsOneWidget);
     final key = harness.router.navigatorKey.currentState!.widget.pages.last.key
-        as ValueKey<(CustomerRoute, String?, int)>;
+        as ValueKey<(CustomerLocation, String?, int)>;
     expect(key.value.$2, 'second');
   });
 

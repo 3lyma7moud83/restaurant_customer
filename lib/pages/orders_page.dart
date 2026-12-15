@@ -1,3 +1,4 @@
+import 'package:restaurant_customer/core/navigation/customer_web_router.dart';
 import 'dart:async';
 import '../features/discovery/reorder_button.dart';
 import 'dart:math' as math;
@@ -422,6 +423,14 @@ class _OrdersPageState extends State<OrdersPage> {
       return;
     }
 
+    if (CustomerWebRouter.open(
+        context,
+        shouldOpenTrackingPageForOrderStatus(order['status']?.toString())
+            ? CustomerRoute.tracking
+            : CustomerRoute.order,
+        id: orderId)) {
+      return;
+    }
     final route = AppTheme.platformPageRoute<void>(
       motion: AppRouteMotion.detail,
       builder: (_) => shouldOpenTrackingPageForOrderStatus(

@@ -1,3 +1,6 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:url_launcher/link.dart';
+import 'package:restaurant_customer/core/navigation/customer_web_router.dart';
 import 'package:flutter/material.dart';
 import '../../core/cache/local_reference_cache.dart';
 import '../../core/theme/app_theme.dart';
@@ -13,6 +16,17 @@ import 'search_controller.dart';
 Future<void> openDiscoveryMenu(
     BuildContext context, Map<String, dynamic> restaurant,
     {String? categoryId, String? itemId}) async {
+  if (CustomerWebRouter.open(
+      context,
+      itemId != null
+          ? CustomerRoute.product
+          : categoryId != null
+              ? CustomerRoute.category
+              : CustomerRoute.menu,
+      id: RestaurantsService.restaurantIdOf(restaurant),
+      child: itemId ?? categoryId)) {
+    return;
+  }
   await Navigator.of(context).push(AppTheme.platformPageRoute(
       builder: (_) => RestaurantMenuPage(
           managerId: RestaurantsService.managerIdOf(restaurant),
@@ -137,6 +151,40 @@ class _CatalogSearchPageState extends State<CatalogSearchPage> {
                                     final restaurant = restaurants.isEmpty
                                         ? null
                                         : restaurants.first;
+                                    Widget title = Text(kind == 'restaurant'
+                                        ? RestaurantsService.restaurantNameOf(
+                                            row)
+                                        : '${row['name']}');
+                                    if (kIsWeb && restaurant != null) {
+                                      final location = customerLocation(
+                                        switch (kind) {
+                                          'item' => CustomerRoute.product,
+                                          'category' => CustomerRoute.category,
+                                          _ => CustomerRoute.menu,
+                                        },
+                                        id: id,
+                                        child: kind == 'restaurant'
+                                            ? null
+                                            : row['id']?.toString(),
+                                      );
+                                      final uri = Uri(path: location.path);
+                                      final label = title;
+                                      if (CustomerRouteParser.match(uri) ==
+                                          location) {
+                                        title = Link(
+                                            uri: uri,
+                                            builder: (context, follow) =>
+                                                InkWell(
+                                                    onTap: () =>
+                                                        CustomerWebRouter.open(
+                                                            context,
+                                                            location.route,
+                                                            id: location.id,
+                                                            child:
+                                                                location.child),
+                                                    child: label));
+                                      }
+                                    }
                                     return ListTile(
                                         leading: Icon(kind == 'restaurant'
                                             ? Icons.storefront_rounded
@@ -144,10 +192,7 @@ class _CatalogSearchPageState extends State<CatalogSearchPage> {
                                                 ? Icons.category_outlined
                                                 : Icons
                                                     .restaurant_menu_rounded),
-                                        title: Text(kind == 'restaurant'
-                                            ? RestaurantsService
-                                                .restaurantNameOf(row)
-                                            : '${row['name']}'),
+                                        title: title,
                                         subtitle: Text([
                                           if (kind == 'item')
                                             '${row['price']} ج.م',

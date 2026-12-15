@@ -1,3 +1,4 @@
+import 'package:restaurant_customer/core/navigation/customer_web_router.dart';
 import 'dart:async';
 import '../features/discovery/order_timeline.dart';
 import 'dart:convert';
@@ -844,6 +845,10 @@ class _OrderTrackingPageState extends State<OrderTrackingPage> {
       _deliveryConfirmationDialogOpen = false;
     }
     if (reportIssue == true && mounted) {
+      if (CustomerWebRouter.open(context, CustomerRoute.issue,
+          id: OrdersService.idOf(order))) {
+        return;
+      }
       await Navigator.of(context).push<bool>(
         AppTheme.platformPageRoute(
             builder: (_) => DeliveryIssuePage(order: order)),
@@ -907,6 +912,10 @@ class _OrderTrackingPageState extends State<OrderTrackingPage> {
   }
 
   void _openChatPage() {
+    if (CustomerWebRouter.open(context, CustomerRoute.chat,
+        id: widget.orderId)) {
+      return;
+    }
     Navigator.push(
       context,
       AppTheme.platformPageRoute(

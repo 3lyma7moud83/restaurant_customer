@@ -15,6 +15,14 @@ enum CustomerRoute {
   support('/support'),
   privacy('/privacy'),
   security('/security'),
+  menu('/restaurants/:restaurant'),
+  product('/restaurants/:restaurant/products/:product'),
+  category('/restaurants/:restaurant/categories/:category'),
+  cart('/cart', requiresSession: true),
+  order('/orders/:order', requiresSession: true),
+  tracking('/orders/:order/tracking', requiresSession: true),
+  chat('/orders/:order/chat', requiresSession: true),
+  issue('/orders/:order/delivery-issue', requiresSession: true),
   notFound('/not-found');
 
   const CustomerRoute(this.path, {this.requiresSession = false});
@@ -23,31 +31,68 @@ enum CustomerRoute {
   final bool requiresSession;
 }
 
-class CustomerRouteParser extends RouteInformationParser<CustomerRoute> {
+typedef CustomerLocation = ({CustomerRoute route, String? id, String? child});
+
+CustomerLocation customerLocation(CustomerRoute route,
+        {String? id, String? child}) =>
+    (route: route, id: id, child: child);
+
+extension CustomerLocationPath on CustomerLocation {
+  String get path => route.path.split('/').indexed.map((segment) {
+        if (!segment.$2.startsWith(':')) return segment.$2;
+        return (segment.$1 == 2 ? id : child) ?? '';
+      }).join('/');
+}
+
+class CustomerRouteParser extends RouteInformationParser<CustomerLocation> {
   const CustomerRouteParser();
 
-  @override
-  Future<CustomerRoute> parseRouteInformation(
-    RouteInformation routeInformation,
-  ) {
-    final path = routeInformation.uri.path.replaceFirst(RegExp(r'/+$'), '');
-    return SynchronousFuture(
-      CustomerRoute.values.firstWhere(
-        (route) => route.path == (path.isEmpty ? '/' : path),
-        orElse: () => CustomerRoute.notFound,
-      ),
-    );
+  static final _id = RegExp(
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+  );
+
+  static CustomerLocation match(Uri uri) {
+    final segments = uri.pathSegments.toList();
+    while (segments.isNotEmpty && segments.last.isEmpty) {
+      segments.removeLast();
+    }
+    for (final route in CustomerRoute.values) {
+      final pattern = Uri.parse(route.path).pathSegments;
+      if (pattern.length != segments.length) continue;
+      String? id;
+      String? child;
+      var valid = true;
+      for (var i = 0; i < pattern.length; i++) {
+        if (pattern[i].startsWith(':') && _id.hasMatch(segments[i])) {
+          if (id == null) {
+            id = segments[i].toLowerCase();
+          } else {
+            child = segments[i].toLowerCase();
+          }
+        } else if (pattern[i] != segments[i] || pattern[i].startsWith(':')) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) return customerLocation(route, id: id, child: child);
+    }
+    return customerLocation(CustomerRoute.notFound);
   }
 
   @override
-  RouteInformation restoreRouteInformation(CustomerRoute configuration) =>
+  Future<CustomerLocation> parseRouteInformation(
+          RouteInformation routeInformation) =>
+      SynchronousFuture(match(routeInformation.uri));
+
+  @override
+  RouteInformation restoreRouteInformation(CustomerLocation configuration) =>
       RouteInformation(uri: Uri(path: configuration.path));
 }
 
 typedef CustomerRouteSession = ({String userId, DateTime? expiresAt});
 
-class CustomerWebRouter extends RouterDelegate<CustomerRoute>
-    with ChangeNotifier, PopNavigatorRouterDelegateMixin<CustomerRoute> {
+class CustomerWebRouter extends RouterDelegate<CustomerLocation>
+    with ChangeNotifier, PopNavigatorRouterDelegateMixin<CustomerLocation> {
   CustomerWebRouter({
     required this.navigatorKey,
     required CustomerRouteSession? initialSession,
@@ -66,10 +111,10 @@ class CustomerWebRouter extends RouterDelegate<CustomerRoute>
   @override
   final GlobalKey<NavigatorState> navigatorKey;
   final Future<CustomerRouteSession?> Function() validateSession;
-  final Widget Function(CustomerRoute) buildPage;
+  final Widget Function(CustomerLocation) buildPage;
   final VoidCallback? onSessionReady;
   late final StreamSubscription<CustomerRouteSession?> _sessionSubscription;
-  CustomerRoute _route = CustomerRoute.home;
+  CustomerLocation _route = customerLocation(CustomerRoute.home);
   CustomerRouteSession? _verifiedSession;
   Timer? _expiryTimer;
   bool _checking = false;
@@ -80,37 +125,41 @@ class CustomerWebRouter extends RouterDelegate<CustomerRoute>
   int _validation = 0;
 
   @override
-  CustomerRoute get currentConfiguration => _route;
+  CustomerLocation get currentConfiguration => _route;
 
   bool get hasVerifiedSession =>
       _verifiedSession != null && _isCurrent(_verifiedSession!);
 
   @override
-  Future<void> setNewRoutePath(CustomerRoute configuration) {
+  Future<void> setNewRoutePath(CustomerLocation configuration) {
     _route = configuration;
     _skipLoginIfSignedIn();
     return SynchronousFuture(null);
   }
 
-  static bool open(BuildContext context, CustomerRoute route) {
+  static bool open(BuildContext context, CustomerRoute route,
+      {String? id, String? child}) {
     final router = Router.maybeOf(context);
     final delegate = router?.routerDelegate;
     if (delegate is! CustomerWebRouter) return false;
     Router.navigate(context, () {
-      delegate.setNewRoutePath(route);
+      delegate.setNewRoutePath(CustomerRouteParser.match(
+          Uri(path: customerLocation(route, id: id, child: child).path)));
       delegate.notifyListeners();
     });
     return true;
   }
 
   void requireLogin() {
-    if (!_route.requiresSession) _route = CustomerRoute.login;
+    if (!_route.route.requiresSession) {
+      _route = customerLocation(CustomerRoute.login);
+    }
     _updateSession(null, allowGuestHome: false);
   }
 
   void _skipLoginIfSignedIn() {
-    if (_verifiedSession != null && _route == CustomerRoute.login) {
-      _route = CustomerRoute.home;
+    if (_verifiedSession != null && _route.route == CustomerRoute.login) {
+      _route = customerLocation(CustomerRoute.home);
     }
   }
 
@@ -187,15 +236,15 @@ class CustomerWebRouter extends RouterDelegate<CustomerRoute>
     final canShowHome = userId != null || _allowGuestHome;
     final showChecking = _checking &&
         (!_preservePublicStack ||
-            _route.requiresSession ||
-            _route == CustomerRoute.login);
+            _route.route.requiresSession ||
+            _route.route == CustomerRoute.login);
     final visibleRoute =
-        userId == null && (_route.requiresSession || !canShowHome)
-            ? CustomerRoute.login
+        userId == null && (_route.route.requiresSession || !canShowHome)
+            ? customerLocation(CustomerRoute.login)
             : _route;
     final pageKey = ValueKey((
       visibleRoute,
-      visibleRoute.requiresSession ? userId : null,
+      visibleRoute.route.requiresSession ? userId : null,
       _homeRevision,
     ));
 
@@ -211,9 +260,9 @@ class CustomerWebRouter extends RouterDelegate<CustomerRoute>
           if (canShowHome)
             _CustomerPage(
               key: ValueKey((CustomerRoute.home, _homeRevision)),
-              child: buildPage(CustomerRoute.home),
+              child: buildPage(customerLocation(CustomerRoute.home)),
             ),
-          if (visibleRoute != CustomerRoute.home)
+          if (visibleRoute.route != CustomerRoute.home)
             _CustomerPage(
               key: pageKey,
               child: buildPage(visibleRoute),
@@ -221,8 +270,8 @@ class CustomerWebRouter extends RouterDelegate<CustomerRoute>
         ],
       ],
       onDidRemovePage: (page) {
-        if (_route != CustomerRoute.home && page.key == pageKey) {
-          _route = CustomerRoute.home;
+        if (_route.route != CustomerRoute.home && page.key == pageKey) {
+          _route = customerLocation(CustomerRoute.home);
           notifyListeners();
         }
       },

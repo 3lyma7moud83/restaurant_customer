@@ -324,6 +324,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted) {
         return;
       }
+      if (CustomerWebRouter.open(context, CustomerRoute.cart)) {
+        return;
+      }
       await Navigator.push(
         context,
         AppTheme.platformPageRoute(
@@ -366,6 +369,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       return;
     }
 
+    if (CustomerWebRouter.open(context, CustomerRoute.menu, id: restaurantId)) {
+      return;
+    }
     Navigator.push(
       context,
       AppTheme.platformPageRoute(
@@ -1552,7 +1558,9 @@ class _MainDrawerState extends State<HomeMainDrawer> {
       return;
     }
     Navigator.pop(context);
-    if (CustomerWebRouter.open(context, CustomerRoute.login)) return;
+    if (CustomerWebRouter.open(context, CustomerRoute.login)) {
+      return;
+    }
 
     await Navigator.push(
       context,
@@ -1569,7 +1577,9 @@ class _MainDrawerState extends State<HomeMainDrawer> {
       return;
     }
     Navigator.pop(context);
-    if (CustomerWebRouter.open(context, route)) return;
+    if (CustomerWebRouter.open(context, route)) {
+      return;
+    }
 
     await Navigator.push(
       context,
