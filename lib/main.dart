@@ -316,7 +316,10 @@ Widget _webPage(CustomerLocation location) => switch (location.route) {
 Future<Map<String, dynamic>?> _loadRestaurantRoute(
     CustomerLocation location) async {
   final id = location.id!;
-  final restaurant = await RestaurantsService.getRestaurantDetails(id);
+  final restaurant = Supabase.instance.client.auth.currentUser == null
+      ? await RestaurantsService.getPublicRestaurantForLink(id)
+      : await RestaurantsService.getRestaurantDetails(id);
+  if (restaurant == null) return null;
   if (location.child == null) return restaurant;
   final item = location.route == CustomerRoute.product;
   final selected = await Supabase.instance.client

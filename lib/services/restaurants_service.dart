@@ -714,6 +714,30 @@ class RestaurantsService {
     }
   }
 
+  /// Resolves a shared catalog link through the same public visibility
+  /// contract used by the nearby feed. The guest role cannot read managers.
+  static Future<Map<String, dynamic>?> getPublicRestaurantForLink(
+    String restaurantId,
+  ) async {
+    final location = await _client
+        .from('restaurant_locations')
+        .select('lat,lng')
+        .eq('restaurant_id', restaurantId)
+        .maybeSingle();
+    final latitude = location?['lat'];
+    final longitude = location?['lng'];
+    if (latitude is! num || longitude is! num) return null;
+
+    final restaurants = await getNearby(
+      latitude: latitude.toDouble(),
+      longitude: longitude.toDouble(),
+    );
+    for (final restaurant in restaurants) {
+      if (restaurantIdOf(restaurant) == restaurantId) return restaurant;
+    }
+    return null;
+  }
+
   static Future<Map<String, dynamic>> getRestaurantDetails(
     String restaurantId, {
     Map<String, dynamic>? fallbackData,
