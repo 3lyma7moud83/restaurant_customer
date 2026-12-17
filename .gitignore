@@ -71,3 +71,4 @@ supabase/tests/node_modules/
 .git.corrupt-backup-*/
 
 supabase/.temp/
+.vercel
