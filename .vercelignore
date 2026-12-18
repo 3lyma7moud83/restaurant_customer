@@ -1,0 +1,15 @@
+.git
+.git.corrupt-backup-*/
+.dart_tool
+build/
+build_*/
+android/
+android_000/
+ios/
+macos/
+linux/
+windows/
+windows_000/
+*.log
+tmp_*
+*_capture_*.png
