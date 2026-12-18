@@ -61,6 +61,11 @@ class _SplashVideoScreenState<T> extends State<SplashVideoScreen<T>>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // Web owns the document-level splash and must not replay a second Flutter
+    // cover that can remain visible if the HTML splash lifecycle retires first.
+    if (kIsWeb) {
+      _visible = false;
+    }
     unawaited(_initializeApp());
     // Web owns its HTML splash before Flutter loads. Never replay it in Flutter.
     if (!kIsWeb) {
