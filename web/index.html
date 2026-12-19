@@ -427,6 +427,12 @@
         if (disposed || appReady) return;
         appReady = true;
         metrics.appReadyAt = performance.now();
+        // A non-active/background tab may never start the visual presentation
+        // clock. Do not keep the startup overlay above a ready Flutter app.
+        if (document.hidden) {
+          removeOverlay();
+          return;
+        }
         if (startedAt !== null && performance.now() >= deadlineAt - fadeMs) {
           beginFade();
         }
