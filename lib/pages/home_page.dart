@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../core/ui/app_motion.dart';
 import '../core/ui/app_brand_glow.dart';
@@ -1838,6 +1839,18 @@ class _MainDrawerState extends State<HomeMainDrawer> {
               _openContentPage(
                 section: AppContentSection.privacyPolicy,
                 fallbackTitle: context.tr('drawer.privacy'),
+              ),
+            ),
+          ),
+          _DrawerTile(
+            icon: Icons.description_outlined,
+            title: context.tr('drawer.terms'),
+            onTap: () => unawaited(
+              launchUrl(
+                Uri.parse('https://www.delivery-mat3mk.com/terms'),
+                mode: kIsWeb
+                    ? LaunchMode.platformDefault
+                    : LaunchMode.externalApplication,
               ),
             ),
           ),
