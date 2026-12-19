@@ -38,4 +38,19 @@ void main() {
     }
     expect(unregistered, isEmpty);
   });
+
+  test('terms public route and standalone web entry are configured', () {
+    final terms = CustomerRoute.values
+        .firstWhere((route) => route.path == '/terms');
+    expect(terms.requiresSession, isFalse);
+
+    final vercel = File('vercel.json').readAsStringSync();
+    expect(vercel, contains('"source": "/terms"'));
+    expect(vercel, contains('"destination": "/terms.html"'));
+
+    final html = File('web/terms.html').readAsStringSync();
+    expect(html, contains('lang="ar"'));
+    expect(html, contains('dir="rtl"'));
+    expect(html, contains('آخر تحديث'));
+  });
 }

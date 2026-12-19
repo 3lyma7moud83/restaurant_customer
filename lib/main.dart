@@ -29,6 +29,7 @@ import 'services/restaurants_service.dart';
 import 'services/orders_service.dart';
 import 'pages/home_page.dart';
 import 'pages/app_content_page.dart';
+import 'pages/terms_page.dart';
 import 'pages/auth/login_page.dart';
 import 'pages/auth/widgets/profile_page.dart';
 import 'pages/orders_page.dart';
@@ -259,6 +260,7 @@ Widget _webPage(CustomerLocation location) => switch (location.route) {
           AppContentSection.securityPolicy,
           'drawer.security',
         ),
+      CustomerRoute.terms => const TermsPage(),
       CustomerRoute.menu ||
       CustomerRoute.product ||
       CustomerRoute.category =>

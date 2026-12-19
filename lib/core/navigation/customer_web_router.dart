@@ -15,6 +15,7 @@ enum CustomerRoute {
   support('/support'),
   privacy('/privacy'),
   security('/security'),
+  terms('/terms'),
   menu('/restaurants/:restaurant'),
   product('/restaurants/:restaurant/products/:product'),
   category('/restaurants/:restaurant/categories/:category'),

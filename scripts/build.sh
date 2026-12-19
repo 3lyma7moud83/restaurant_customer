@@ -197,6 +197,9 @@ build_web() {
   flutter config --enable-web
   flutter pub get
   flutter build web --release --pwa-strategy=none
+  if [ -f "web/terms.html" ]; then
+    cp "web/terms.html" "build/web/terms.html"
+  fi
 }
 
 ensure_flutter
