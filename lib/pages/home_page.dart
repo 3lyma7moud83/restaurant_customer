@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../core/ui/app_motion.dart';
 import '../core/ui/app_brand_glow.dart';
@@ -15,6 +14,7 @@ import '../core/localization/app_localizations.dart';
 import '../core/localization/locale_controller.dart';
 import '../core/location/location_access_controller.dart';
 import '../core/navigation/customer_web_router.dart';
+import '../core/navigation/open_external_url.dart';
 import '../core/services/error_logger.dart';
 import '../core/theme/app_theme.dart';
 import '../core/theme/theme_controller.dart';
@@ -1845,14 +1845,8 @@ class _MainDrawerState extends State<HomeMainDrawer> {
           _DrawerTile(
             icon: Icons.description_outlined,
             title: context.tr('drawer.terms'),
-            onTap: () => unawaited(
-              launchUrl(
-                Uri.parse('https://www.delivery-mat3mk.com/terms'),
-                mode: kIsWeb
-                    ? LaunchMode.platformDefault
-                    : LaunchMode.externalApplication,
-              ),
-            ),
+            onTap: () =>
+                unawaited(openExternalUrl('https://www.delivery-mat3mk.com/terms')),
           ),
           _DrawerTile(
             icon: Icons.shield_outlined,
